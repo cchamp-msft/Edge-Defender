@@ -14,6 +14,7 @@ export default defineConfig({
     transformIndexHtml: html => html.replaceAll('%EDGE_PUBLIC_URL%', publicUrl),
   }],
   server: {
+    host: "0.0.0.0",
     port: 5177,
     proxy: {
       '/ws': { target: `ws://${bridge}`, ws: true },

@@ -610,6 +610,54 @@ export async function buildGate(scene) {
   };
 }
 
+// -------------------------------------------------------- counter-strike retorts
+// Friendly streaks that fly OUT from the shield toward a scanner's bearing
+// when the bridge fires back (nmap/icmp/udp) — the reaction, made visible.
+// Same bearing hash as the incoming hostiles, so you watch it leave from the
+// exact direction the offender attacks from.
+export class Retorts {
+  constructor(scene, shield, bursts) {
+    this.scene = scene; this.shield = shield; this.bursts = bursts;
+    this.active = [];
+  }
+
+  spawn(ip, color = 0x2de0d0) {
+    if (this.active.length > 20) return;
+    const { azimuth, elevation } = ipBearing(ip);
+    const a = azimuth + (Math.random() - 0.5) * 0.1;
+    const e = elevation * 0.6 + (Math.random() - 0.5) * 0.1;
+    const mesh = placeholderCourier();
+    mesh.add(new THREE.PointLight(color, 2, 9));
+    mesh.position.copy(bearingToVec(a, e, SHIELD_RADIUS + 1.5));
+    this.scene.add(mesh);
+    this.active.push({
+      mesh, color,
+      speed: 55 + Math.random() * 15,
+      range: 88 + Math.random() * 14,
+      trail: new Trail(this.scene, color),
+    });
+  }
+
+  update(dt, now) {
+    for (let i = this.active.length - 1; i >= 0; i--) {
+      const a = this.active[i];
+      const p = a.mesh.position;
+      const dir = p.clone().normalize();
+      p.addScaledVector(dir, a.speed * dt);
+      a.mesh.lookAt(p.clone().add(dir));
+      a.trail.push(p);
+      if (p.length() > a.range) {
+        // Burst at the target + a gold ripple on the shield where it launched.
+        this.shield.addImpact(dir, now, 1);
+        this.bursts.spawn(p, a.color, 50, 9);
+        this.scene.remove(a.mesh);
+        a.trail.dispose(this.scene);
+        this.active.splice(i, 1);
+      }
+    }
+  }
+}
+
 // ------------------------------------------------------------- worker drones
 // One orb per top-10 LAN talker (topLan from the stats loop). Each host gets
 // a stable identity color hashed from its IP, a defined sphere body, and an

@@ -12,7 +12,7 @@ import { Net } from './net.js';
 import { buildWorld } from './world.js';
 import { buildShield } from './shield.js';
 import { buildSwarm } from './swarm.js';
-import { Hostiles, Couriers, Workers, Bursts, buildGate } from './actors.js';
+import { Hostiles, Couriers, Workers, Bursts, Retorts, buildGate } from './actors.js';
 import { buildHome } from './home.js';
 import { Hud } from './hud.js';
 import { loadLook, saveLook } from './themes.js';
@@ -91,6 +91,7 @@ const hostiles = new Hostiles(scene, shield, bursts, (ev, heavy, dir) => {
 hostiles.skin = look.invaders;
 const couriers = new Couriers(scene, shield, bursts, gate.group);
 couriers.arriveR = home.radius;
+const retorts = new Retorts(scene, shield, bursts);
 
 // The look panel: every pick applies live and is remembered for next time.
 hud.initLook(look, async (kind, value) => {
@@ -124,10 +125,18 @@ net.addEventListener('stats', e => {
 net.addEventListener('event', e => {
   const ev = e.detail;
   if (ev.backlog) return;                 // history: counted in stats, not animated
-  if (ev.kind === 'attack') hostiles.spawn(ev);
+  if (ev.kind === 'attack') { hostiles.spawn(ev); hud.noteAttack(ev); }
   else if (ev.kind === 'accept') { couriers.spawn(ev); hud.addAccept(ev); hud.chime(); }
   else if (ev.kind === 'lan') swarm.spawn(ev);
   else if (ev.kind === 'cef') { hud.addCef(ev); cefT = now(); }
+});
+
+// Counter-strike frames from the bridge: stream the HUD log + launch a
+// friendly streak out toward the offender's bearing on the way out.
+net.addEventListener('strike', e => {
+  const m = e.detail;
+  hud.onStrike(m);
+  if (m.status === 'start') retorts.spawn(m.ip, m.kind === 'icmp' ? 0xffab2e : m.kind === 'udp' ? 0x7ea6ff : 0x2de0d0);
 });
 
 // Debug handle for inspection from the console.
@@ -150,6 +159,7 @@ renderer.setAnimationLoop(() => {
   gate.update(t);
   hostiles.update(t, dt, t);
   couriers.update(t, dt, t);
+  retorts.update(dt, t);
   workers.update(t);
 
   const cefAge = t - cefT;

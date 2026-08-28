@@ -23,6 +23,8 @@ export class Net extends EventTarget {
         this.dispatchEvent(new CustomEvent('event', { detail: msg.ev }));
       } else if (msg.type === 'stats') {
         this.dispatchEvent(new CustomEvent('stats', { detail: msg }));
+      } else if (msg.type === 'strike') {
+        this.dispatchEvent(new CustomEvent('strike', { detail: msg }));
       }
     };
     ws.onclose = () => {

@@ -63,6 +63,29 @@ The Homeworld and Meteor storm follow
 [netsec-defender](https://github.com/Frette69/netsec-defender), a Home
 Assistant card built on this project that swaps the station for an Earth and
 the bots for meteors.
+## Counter-strikes
+
+Clicking an IP opens the recon drill-down, which also offers **counter-strikes**
+— the bridge hits the scanner back from this host (`POST /api/strike`,
+results streamed live over the WS into the panel, and a friendly streak flies
+out toward the offender's bearing in the scene):
+
+| Button | What it does |
+| --- | --- |
+| 🔎 FINGERPRINT | `nmap -Pn -sV --top-ports 100`, escalated to `sudo nmap … -O` for OS detection when passwordless sudo is available (checked once, cached) |
+| 💥 ICMP FLOOD | `ping -f` for 15 s (unprivileged; `-i 0.002` is the minimum a non-root user may flood at) |
+| 💥 UDP :port | Pure-Node dgram flood at the port the syslog says they were probing (~500 pps), reporting whether the port answers with ICMP port-unreachables |
+
+The panel also shows a **TTL hint** badge: the UDM syslog carries a TTL on
+every denied packet, and the median TTL is a coarse OS fingerprint
+(64 → Linux/Unix-ish, 128 → Windows-ish, 255 → Apple/network gear) plus a
+hop estimate — passive, zero traffic.
+
+Guards: public IPv4 only (no striking 10/8, 192.168/16, 172.16/12, 127/8,
+169.254/16), 15 s per-IP cooldown after a strike, max 3 concurrent strikes,
+hard 60 s duration cap, nmap hard-killed at 90 s. It is a slap, not a meltdown
+— the real deterrent is the WAN block rule (and an abuse email, which the
+panel surfaces).
 
 ## Architecture
 

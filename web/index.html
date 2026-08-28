@@ -84,6 +84,11 @@
     .r-links a { color: var(--amber); text-decoration: none; letter-spacing: 1px; }
     .r-links a:hover { text-decoration: underline; }
     .r-dim { color: var(--dim); font-size: 11px; margin-top: 6px; }
+    .strike-btns { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 8px; }
+    .strike-btn { pointer-events: auto; font-family: 'Rajdhani', system-ui, sans-serif; font-size: 11px; font-weight: 600; letter-spacing: 1.5px; color: var(--teal); background: rgba(53,224,210,.08); border: 1px solid var(--line); border-radius: 3px; padding: 4px 10px; cursor: pointer; }
+    .strike-btn:hover:not(:disabled) { background: rgba(53,224,210,.2); text-shadow: 0 0 8px var(--teal); }
+    .strike-btn:disabled { opacity: .4; cursor: default; }
+    .strike-log { font-family: ui-monospace, 'SF Mono', Menlo, monospace; font-size: 10.5px; line-height: 1.55; color: var(--text); background: rgba(0,0,0,.35); border: 1px solid rgba(53,224,210,.12); border-radius: 3px; padding: 6px 8px; margin-top: 8px; max-height: 170px; overflow-y: auto; white-space: pre-wrap; word-break: break-word; user-select: text; }
     .bar-row { display: grid; grid-template-columns: 108px 1fr 40px; gap: 8px; align-items: center; font-size: 12px; margin-top: 4px; }
     .bar-row .key { font-family: 'Orbitron', monospace; font-size: 10px; color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
     .bar { height: 6px; background: rgba(255,255,255,.06); border-radius: 3px; overflow: hidden; }
@@ -93,7 +98,7 @@
     #ticker { left: 16px; bottom: 16px; width: 480px; max-width: 44vw; font-size: 12px; }
     #ticker .row { display: flex; gap: 10px; padding: 1px 0; opacity: .9; }
     #ticker .t { color: var(--dim); flex: none; font-size: 11px; }
-    #ticker .attack { color: var(--red); } #ticker .accept { color: var(--teal); } #ticker .cef { color: var(--amber); } #ticker .lan { color: #7ea6ff; }
+    #ticker .attack { color: var(--red); } #ticker .accept { color: var(--teal); } #ticker .cef { color: var(--amber); } #ticker .lan { color: #7ea6ff; } #ticker .strike { color: var(--teal); text-shadow: 0 0 8px rgba(53,224,210,.5); }
     #hint { right: 16px; bottom: 16px; font-size: 11px; color: var(--dim); letter-spacing: 1px; }
     .flash { animation: flash .4s ease-out; }
     #sound { pointer-events: auto; right: 16px; bottom: 44px; cursor: pointer; color: var(--dim); background: var(--panel); }

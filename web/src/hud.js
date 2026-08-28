@@ -25,6 +25,9 @@ export class Hud {
     this.soundOn = false;
     this.audio = null;
     this.actx = null;
+    this.reconIp = null;                 // IP the recon panel is showing
+    this.lastDpt = new Map();            // src ip -> last probed port (for the udp strike)
+    this.strikeLines = [];
     $('sound').addEventListener('click', () => this.toggleSound());
     // Phone layout: the data panels are bottom sheets, one open at a time,
     // toggled from the tab bar (the bar is hidden on wider screens).
@@ -55,6 +58,12 @@ export class Hud {
     });
     $('recon-close').addEventListener('click', () => $('recon').classList.remove('open'));
     addEventListener('keydown', e => { if (e.key === 'Escape') { $('recon').classList.remove('open'); $('look').classList.remove('open'); } });
+
+    // Counter-strike buttons (delegated — the panel content is rebuilt per IP).
+    $('recon').addEventListener('click', e => {
+      const b = e.target.closest('[data-strike]');
+      if (b && !b.disabled) this.fireStrike(b.dataset.strike);
+    });
   }
 
   // The look picker: one row of chips per choice (space / home / invaders),
@@ -128,6 +137,8 @@ export class Hud {
     this.reconIp = null;
     const panel = $('recon');
     const body = $('recon-body');
+    this.reconIp = ip;
+    this.strikeLines = [];
     panel.classList.add('open');
     if (this.publicView) {
       // Live recon (SerpAPI, cluster ingress logs) stays on the LAN; shared
@@ -162,6 +173,7 @@ export class Hud {
     const warns = [];
     if (d.geo?.hosting) warns.push('hosting/DC');
     if (d.geo?.proxy) warns.push('proxy/VPN');
+    if (d.ttl?.hint) badges.push(`⏱ TTL ${d.ttl.median} → ${d.ttl.hint} · ~${d.ttl.hops} hops`);
 
     const hitRow = h => {
       const cls = h.status < 400 ? 'ok' : h.status < 500 ? 'warn' : 'err';
@@ -193,6 +205,15 @@ export class Hud {
         <a href="${esc(d.links.greynoise)}" target="_blank" rel="noopener noreferrer">GREYNOISE</a>
         <a href="${esc(d.links.shodan)}" target="_blank" rel="noopener noreferrer">SHODAN</a>
         <a href="${esc(d.links.google)}" target="_blank" rel="noopener noreferrer">GOOGLE</a>
+      </div>
+      <div class="r-section">
+        <div class="sub">Counter-strike · fire back from this host</div>
+        <div class="strike-btns">
+          <button class="strike-btn" data-strike="nmap" title="nmap top-100 + service versions (+ OS via sudo)">🔎 FINGERPRINT</button>
+          <button class="strike-btn" data-strike="icmp" title="ping -f for 15s">💥 ICMP FLOOD</button>
+          <button class="strike-btn" data-strike="udp" title="UDP flood at the port they were probing">💥 UDP <span class="udp-port">:${this.lastDpt.get(d.ip) ?? 53}</span></button>
+        </div>
+        <pre class="strike-log" hidden></pre>
       </div>`;
     if (!d.serpPending) return;
     // The search runs on after the rest of the panel is up; drop the answer
@@ -207,6 +228,95 @@ export class Hud {
     const slot = $('r-serp');
     if (slot && this.reconIp === d.ip) slot.innerHTML = serpHtml(serp);
   }
+
+  // ------------------------------------------------------- counter-strike
+  async fireStrike(kind) {
+    const ip = this.reconIp;
+    if (!ip) return;
+    const port = this.lastDpt.get(ip) ?? 53;
+    this.setStrikeBusy(true);
+    this.logStrike(`▶ ${kind === 'nmap' ? 'nmap -Pn -sV' : kind === 'icmp' ? 'ping -f' : `udp flood :${port}`} vs ${ip} …`);
+    try {
+      const r = await fetch('/api/strike', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ip, kind, port }),
+      });
+      const d = await r.json();
+      if (!r.ok) { this.logStrike(`⚠ ${d.error ?? r.status}`); this.setStrikeBusy(false); }
+    } catch (e) {
+      this.logStrike(`⚠ ${e.message}`);
+      this.setStrikeBusy(false);
+    }
+  }
+
+  onStrike(m) {
+    if (m.ip !== this.reconIp) return;
+    if (m.status === 'start') { this.setStrikeBusy(true); this.retort(); }
+    else if (m.status === 'progress') this.logStrike(this.strikeProgress(m), { replace: m.kind !== 'nmap' });
+    else if (m.status === 'error') { this.setStrikeBusy(false); this.logStrike(`⚠ ${m.data?.error ?? 'strike failed'}`); }
+    else if (m.status === 'done') {
+      this.setStrikeBusy(false);
+      this.logStrike(this.strikeDone(m));
+      this.tick('strike', this.strikeTick(m));
+    }
+  }
+
+  strikeProgress(m) {
+    if (m.kind === 'nmap') return `  ${m.data.line}`;
+    if (m.kind === 'icmp') return `  flooding … ${m.data.elapsed}s`;
+    return `  sent ${fmt(m.data.sent)} · ~${fmt(m.data.pps)} pps${m.data.unreach ? ` · icmp-err ${fmt(m.data.unreach)}` : ''}`;
+  }
+
+  strikeDone(m) {
+    const d = m.data ?? {};
+    if (m.kind === 'nmap') {
+      const os = d.os
+        ? ` · OS: ${d.os.name}${d.os.accuracy != null ? ` (${d.os.accuracy}%${d.os.guessed ? ' guess' : ''})` : ''}`
+        : d.timedOut ? ' · OS: n/a (timed out)' : ' · OS: n/a (needs open + closed ports)';
+      const n = d.openPorts?.length ?? 0;
+      return `✔ done in ${(d.ms / 1000).toFixed(0)}s${os} · ${n} open port${n === 1 ? '' : 's'}${d.escalated ? ' (sudo -O)' : ''}`;
+    }
+    if (m.kind === 'icmp') return d.sent != null ? `✔ ${fmt(d.sent)} sent · ${fmt(d.recv)} back · ${d.lossPct}% loss · ~${fmt(d.pps)} pps` : `✔ ended${d.note ? ` (${d.note})` : ''}`;
+    return `✔ ${d.note ?? ''} · ${fmt(d.sent)} sent · ~${fmt(d.pps)} pps`;
+  }
+
+  strikeTick(m) {
+    const d = m.data ?? {};
+    if (m.kind === 'nmap') return `⚔ ${m.ip}: ${d.openPorts?.length ?? 0} open ports${d.os ? ` · ${d.os.name}` : ''}`;
+    if (m.kind === 'icmp') return `⚔ ${m.ip}: ${fmt(d.sent ?? 0)} icmp pings at ~${fmt(d.pps ?? 0)} pps`;
+    return `⚔ ${m.ip}: flooded their :${d.port ?? '?'} · ${fmt(d.sent ?? 0)} packets`;
+  }
+
+  setStrikeBusy(busy) {
+    document.querySelectorAll('#recon-body .strike-btn').forEach(b => { b.disabled = busy; });
+  }
+
+  logStrike(line, { replace = false } = {}) {
+    const el = document.querySelector('#recon-body .strike-log');
+    if (!el) return;
+    // Progress frames overwrite their own gauge line (indented) but never
+    // the launch / done / error lines.
+    const last = this.strikeLines[this.strikeLines.length - 1];
+    if (replace && last?.startsWith('  ')) this.strikeLines[this.strikeLines.length - 1] = line;
+    else this.strikeLines.push(line);
+    if (this.strikeLines.length > 80) this.strikeLines.shift();
+    el.hidden = false;
+    el.textContent = this.strikeLines.join('\n');
+    el.scrollTop = el.scrollHeight;
+  }
+
+  // An attack event landed — remember which port it probed (for the udp
+  // strike) and refresh the button label if this IP's panel is open.
+  noteAttack(ev) {
+    if (ev.src && ev.dpt) this.lastDpt.set(ev.src, ev.dpt);
+    if (ev.src === this.reconIp) {
+      const el = document.querySelector('#recon-body .udp-port');
+      if (el && ev.dpt) el.textContent = ':' + ev.dpt;
+    }
+  }
+
+  // Ascending blip — our counter-strike leaves (contrast with the falling zap).
+  retort() { this.blip(180, 960, 0.35, 'square', 0.05); }
 
   toggleSound() {
     this.soundOn = !this.soundOn;

@@ -17,7 +17,9 @@
 
 import { createServer } from 'node:http';
 import { spawn, execFile } from 'node:child_process';
-import { readFileSync, existsSync, statSync } from 'node:fs';
+import { readFileSync, existsSync, statSync, rmSync } from 'node:fs';
+import { homedir, tmpdir } from 'node:os';
+import dgram from 'node:dgram';
 import { join, extname, normalize } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
@@ -107,6 +109,21 @@ function broadcast(obj) {
   for (const ws of clients) if (ws.readyState === WebSocket.OPEN) ws.send(ws.isPublic ? pubData : data);
 }
 
+// Per-source TTL samples from denied traffic: TTL doubles as a coarse OS
+// fingerprint (base 64 = Linux/Unix-ish, 128 = Windows-ish, 255 = Apple /
+// network gear) and a hop-distance estimate, at zero extra traffic.
+const ttlSamples = new Map();            // src -> [ttl, ...] capped
+function sampleTtl(ev) {
+  if (ev.kind !== 'attack' || !ev.src || !Number.isFinite(ev.ttl)) return;
+  let arr = ttlSamples.get(ev.src);
+  if (!arr) {
+    if (ttlSamples.size >= 512) ttlSamples.delete(ttlSamples.keys().next().value);
+    arr = [];
+    ttlSamples.set(ev.src, arr);
+  }
+  if (arr.length < 16) arr.push(ev.ttl);
+}
+
 // ------------------------------------------------------------------ live tail
 let lastEventNs = BigInt(Date.now()) * 1_000_000n;
 let tailFailures = 0;
@@ -124,7 +141,7 @@ function startTail() {
       for (const [tsNs, line] of stream.values ?? []) {
         if (BigInt(tsNs) > lastEventNs) lastEventNs = BigInt(tsNs);
         const ev = parseLine(Number(tsNs) / 1e6, line);
-        if (ev && ev.kind !== 'other') broadcast({ type: 'event', ev });
+        if (ev && ev.kind !== 'other') { sampleTtl(ev); broadcast({ type: 'event', ev }); }
       }
     }
   });
@@ -149,7 +166,7 @@ function startPolling() {
         for (const [tsNs, line] of stream.values ?? []) {
           if (BigInt(tsNs) > lastEventNs) lastEventNs = BigInt(tsNs);
           const ev = parseLine(Number(tsNs) / 1e6, line);
-          if (ev && ev.kind !== 'other') broadcast({ type: 'event', ev });
+          if (ev && ev.kind !== 'other') { sampleTtl(ev); broadcast({ type: 'event', ev }); }
         }
       }
     } catch (e) { log('[poll] error', e.message); }
@@ -350,6 +367,7 @@ async function recon(ip) {
       abuse: rdapAbuseEmails(rdap.value),
     } : null,
     ingress: ingress.status === 'fulfilled' ? ingress.value : [],
+    ttl: ttlHint(ip),
     links: {
       abuseipdb: `https://www.abuseipdb.com/check/${ip}`,
       greynoise: `https://viz.greynoise.io/ip/${ip}`,
@@ -359,6 +377,168 @@ async function recon(ip) {
   };
   reconCache.set(ip, { at: Date.now(), data });
   return withSerp(data);
+}
+
+function ttlHint(ip) {
+  const s = ttlSamples.get(ip);
+  if (!s?.length) return null;
+  const med = [...s].sort((a, b) => a - b)[Math.floor(s.length / 2)];
+  const base = med <= 64 ? 64 : med <= 128 ? 128 : 255;
+  return {
+    seen: s.length, median: med, base, hops: base - med,
+    hint: base === 64 ? 'Linux/Unix-ish' : base === 128 ? 'Windows-ish' : 'Apple/network gear',
+  };
+}
+
+// ------------------------------------------------------------------ strikes
+// POST /api/strike {ip, kind, port?, duration?} — hit a scanner back.
+//   nmap — ports + service versions, with -O OS detection when passwordless
+//          sudo is available; console lines stream as 'progress' frames and
+//          the -oG (grepable) file plus OS lines are parsed for the
+//          structured 'done' summary (nmap 7.92 predates -oJ).
+//   icmp — `ping -f` for `duration` seconds (works unprivileged here; SIGINT
+//          gets the clean stats summary).
+//   udp  — pure-Node dgram flood at the port they were probing, rate-capped;
+//          ICMP port-unreachables come back as empty dgram messages, so we
+//          can report whether the port is closed vs. silent.
+// Every strike broadcasts {type:'strike', ip, kind, status} frames over the
+// existing WS bus; the HUD streams them into the recon panel.
+
+const strikes = new Map();              // ip -> { kind, active, cooldownUntil }
+let sudoOk = null;
+async function sudoUsable() {
+  if (sudoOk === null) {
+    try { await execFileP('sudo', ['-n', 'true']); sudoOk = true; }
+    catch { sudoOk = false; log('[strike] no passwordless sudo — nmap runs without -O'); }
+  }
+  return sudoOk;
+}
+
+function validPublicIp(ip) {
+  if (!/^\d{1,3}(\.\d{1,3}){3}$/.test(ip)) return 'bad ip';
+  const [a, b] = ip.split('.').map(Number);
+  if (a === 0 || a === 10 || a === 127 || a === 255) return 'private/loopback ip';
+  if (a === 172 && b >= 16 && b <= 31) return 'private/loopback ip';
+  if (a === 192 && b === 168) return 'private/loopback ip';
+  if (a === 169 && b === 254) return 'link-local ip';
+  return null;
+}
+
+function strikeFrame(ip, kind, status, data = {}) {
+  broadcast({ type: 'strike', ip, kind, status, data });
+}
+
+function strikeFinish(ip) {
+  const s = strikes.get(ip);
+  if (s) { s.active = false; s.kind = undefined; s.cooldownUntil = Date.now() + 15_000; }
+}
+
+// grepable (nmap 7.92 has no -oJ): Ports: 53/open/tcp//domain//Unbound/, ...
+function parseGrepablePorts(g) {
+  const m = /Ports:\s*(.+?)\t/.exec(g);
+  if (!m || m[1] === 'None') return [];
+  return m[1].split(', ').map(spec => {
+    const p = spec.split('/');
+    return { p: p[0], state: p[1], proto: p[2], svc: p[4] ?? '', ver: p[6] ?? '' };
+  });
+}
+
+function strikeNmap(ip) {
+  const out = join(tmpdir(), `ed-nmap-${process.pid}-${Date.now()}.g`);
+  let finished = false;
+  const end = (frame) => {
+    if (finished) return;
+    finished = true;
+    try { rmSync(out, { force: true }); } catch {}
+    strikeFinish(ip);
+    strikeFrame(ip, 'nmap', frame.status, frame.data);
+  };
+  (async () => {
+    const os = await sudoUsable();
+    const args = ['-Pn', '-sV', ...(os ? ['-O'] : []), '--top-ports', '100', '-oG', out, ip];
+    const proc = spawn(os ? 'sudo' : 'nmap', os ? ['-n', 'nmap', ...args] : args, { stdio: ['ignore', 'pipe', 'pipe'] });
+    const t0 = Date.now();
+    const timeout = setTimeout(() => proc.kill('SIGKILL'), 90_000);
+    let consoleOut = '';
+    const pump = stream => stream.on('data', d => {
+      consoleOut += d;
+      for (const line of String(d).split('\n')) {
+        const l = line.trim();
+        if (l) strikeFrame(ip, 'nmap', 'progress', { line: l.slice(0, 160) });
+      }
+    });
+    pump(proc.stdout); pump(proc.stderr);
+    proc.on('error', e => end({ status: 'error', data: { error: e.message } }));
+    proc.on('exit', code => {
+      clearTimeout(timeout);
+      let g = '';
+      try { g = readFileSync(out, 'utf8'); } catch {}
+      const ports = parseGrepablePorts(g);
+      const openPorts = ports.filter(p => p.state === 'open');
+      // OS: exact match wins ("OS details: …" / -oG "OS:" line); otherwise the
+      // top aggressive guess from the console ("Aggressive OS guesses: X (91%)").
+      const exact = /OS details: (.+)$/.exec(consoleOut);
+      const omFile = /^OS:\t(.+)/m.exec(g);
+      const guess = /Aggressive OS guesses: (.+?) \((\d+)%\)/.exec(consoleOut);
+      end({
+        status: 'done',
+        data: {
+          code, ms: Date.now() - t0, escalated: os, timedOut: code === 137,
+          os: exact || omFile
+            ? { name: (exact ?? omFile)[1].trim(), accuracy: null }
+            : guess ? { name: guess[1].trim(), accuracy: Number(guess[2]), guessed: true } : null,
+          openPorts,
+        },
+      });
+    });
+  })().catch(e => end({ status: 'error', data: { error: e.message } }));
+}
+
+function strikeIcmp(ip, duration) {
+  const proc = spawn('ping', ['-f', '-i', '0.002', '-q', ip], { stdio: ['ignore', 'pipe', 'pipe'] });
+  const t0 = Date.now();
+  let out = '';
+  proc.stdout.on('data', d => { out += String(d); });
+  proc.on('error', e => { strikeFrame(ip, 'icmp', 'error', { error: e.message }); strikeFinish(ip); });
+  const prog = setInterval(() => strikeFrame(ip, 'icmp', 'progress', { elapsed: Math.round((Date.now() - t0) / 1000) }), 2000);
+  proc.on('exit', () => {
+    clearInterval(prog);
+    const m = /(\d+) packets transmitted, (\d+) received, ([\d.]+)% packet loss/.exec(out);
+    const secs = (Date.now() - t0) / 1000 || 1;
+    strikeFrame(ip, 'icmp', 'done', m
+      ? { sent: Number(m[1]), recv: Number(m[2]), lossPct: Number(m[3]), pps: Math.round(m[1] / secs) }
+      : { sent: null, recv: null, lossPct: null, pps: null, note: 'no stats from ping' });
+    strikeFinish(ip);
+  });
+  // SIGINT (not SIGTERM) is the signal iputils handles with a clean summary.
+  setTimeout(() => proc.kill('SIGINT'), duration * 1000);
+}
+
+function strikeUdp(ip, port, duration) {
+  const sock = dgram.createSocket('udp4');
+  const payload = Buffer.alloc(320);
+  payload.write('EDGE-DEFENDER-COUNTERSTRIKE', 0, 'latin1');
+  const rate = 500;                              // pps cap — a slap, not a meltdown
+  let sent = 0, unreach = 0;
+  const t0 = Date.now();
+  sock.on('message', () => { unreach++; });      // ICMP port-unreachable => empty message
+  sock.bind(0);
+  const tick = setInterval(() => {
+    try { sock.send(payload, port, ip); sent++; } catch {}
+  }, Math.max(1, Math.round(1000 / rate)));
+  const prog = setInterval(() => strikeFrame(ip, 'udp', 'progress', {
+    sent, unreach, pps: Math.round(sent / ((Date.now() - t0) / 1000 || 1)),
+  }), 2000);
+  setTimeout(() => {
+    clearInterval(tick); clearInterval(prog);
+    try { sock.close(); } catch {}
+    const secs = (Date.now() - t0) / 1000 || 1;
+    strikeFrame(ip, 'udp', 'done', {
+      sent, unreach, port, pps: Math.round(sent / secs),
+      note: unreach > 0 ? `their :${port} is closed (ICMP port-unreachables)` : `their :${port} is silent (open, filtered, or swallowing)`,
+    });
+    strikeFinish(ip);
+  }, duration * 1000);
 }
 
 // -------------------------------------------------------------- http + ws
@@ -427,6 +607,42 @@ const server = createServer(async (req, res) => {
       log('[port] error', e.message);
       res.statusCode = 500;
       res.end(JSON.stringify({ error: String(e.message) }));
+    }
+    return;
+  }
+  if (req.url.startsWith('/api/strike') && req.method === 'POST') {
+    const json = (code, obj) => { res.statusCode = code; res.setHeader('Content-Type', 'application/json'); res.end(JSON.stringify(obj)); };
+    let body;
+    try {
+      body = await new Promise((resolve, reject) => {
+        let raw = '';
+        req.on('data', c => { raw += c; if (raw.length > 4096) { reject(new Error('too large')); req.destroy(); } });
+        req.on('end', () => { try { resolve(JSON.parse(raw)); } catch (e) { reject(e); } });
+        req.on('error', reject);
+      });
+    } catch { json(400, { error: 'bad json body' }); return; }
+    const ip = String(body.ip ?? '');
+    const kind = body.kind;
+    const bad = validPublicIp(ip);
+    if (bad) { json(400, { error: bad }); return; }
+    if (!['nmap', 'icmp', 'udp'].includes(kind)) { json(400, { error: 'kind must be nmap | icmp | udp' }); return; }
+    const duration = Math.min(60, Math.max(5, Number(body.duration) || 15));
+    const port = Math.min(65535, Math.max(1, Number(body.port) || 53));
+    const cur = strikes.get(ip) ?? {};
+    if (cur.active) { json(409, { error: `strike already in flight on this ip: ${cur.kind}` }); return; }
+    if (cur.cooldownUntil > Date.now()) { json(429, { error: `cooldown — try again in ${Math.ceil((cur.cooldownUntil - Date.now()) / 1000)}s` }); return; }
+    if ([...strikes.values()].filter(s => s.active).length >= 3) { json(429, { error: 'three strikes already in flight' }); return; }
+    strikes.set(ip, { kind, active: true, cooldownUntil: 0 });
+    json(202, { ok: true, kind, duration, port: kind === 'udp' ? port : undefined });
+    strikeFrame(ip, kind, 'start', { duration, port: kind === 'udp' ? port : undefined });
+    try {
+      if (kind === 'nmap') strikeNmap(ip);
+      else if (kind === 'icmp') strikeIcmp(ip, duration);
+      else strikeUdp(ip, port, duration);
+    } catch (e) {
+      log('[strike] error', e.message);
+      strikeFrame(ip, kind, 'error', { error: e.message });
+      strikeFinish(ip);
     }
     return;
   }

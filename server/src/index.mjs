@@ -17,7 +17,7 @@
 
 import { createServer } from 'node:http';
 import { spawn, execFile } from 'node:child_process';
-import { readFileSync, existsSync, statSync, rmSync } from 'node:fs';
+import { readFileSync, existsSync, statSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import dgram from 'node:dgram';
 import { join, extname, normalize } from 'node:path';
@@ -416,11 +416,14 @@ async function sudoUsable() {
 
 function validPublicIp(ip) {
   if (!/^\d{1,3}(\.\d{1,3}){3}$/.test(ip)) return 'bad ip';
-  const [a, b] = ip.split('.').map(Number);
+  const o = ip.split('.').map(Number);
+  if (o.some(n => n > 255)) return 'bad ip';
+  const [a, b] = o;
   if (a === 0 || a === 10 || a === 127 || a === 255) return 'private/loopback ip';
   if (a === 172 && b >= 16 && b <= 31) return 'private/loopback ip';
   if (a === 192 && b === 168) return 'private/loopback ip';
   if (a === 169 && b === 254) return 'link-local ip';
+  if (a >= 224) return 'multicast/reserved ip';
   return null;
 }
 
@@ -456,9 +459,14 @@ function strikeNmap(ip) {
   (async () => {
     const os = await sudoUsable();
     const args = ['-Pn', '-sV', ...(os ? ['-O'] : []), '--top-ports', '100', '-oG', out, ip];
-    const proc = spawn(os ? 'sudo' : 'nmap', os ? ['-n', 'nmap', ...args] : args, { stdio: ['ignore', 'pipe', 'pipe'] });
+    // Pre-create the -oG file bridge-owned: under sudo the scan runs as root,
+    // which would otherwise root-own the file and make rmSync in end() fail.
+    try { writeFileSync(out, ''); } catch {}
+    // GNU timeout owns the 90s cap and signals the whole process group, so a
+    // sudo-escalated nmap can't outlive its sudo parent as an orphan;
+    // --preserve-status keeps the SIGKILL'd child's 137 (timedOut detection).
+    const proc = spawn('timeout', ['-s', 'KILL', '--preserve-status', '90', ...(os ? ['sudo', '-n'] : []), 'nmap', ...args], { stdio: ['ignore', 'pipe', 'pipe'] });
     const t0 = Date.now();
-    const timeout = setTimeout(() => proc.kill('SIGKILL'), 90_000);
     let consoleOut = '';
     const pump = stream => stream.on('data', d => {
       consoleOut += d;
@@ -470,7 +478,6 @@ function strikeNmap(ip) {
     pump(proc.stdout); pump(proc.stderr);
     proc.on('error', e => end({ status: 'error', data: { error: e.message } }));
     proc.on('exit', code => {
-      clearTimeout(timeout);
       let g = '';
       try { g = readFileSync(out, 'utf8'); } catch {}
       const ports = parseGrepablePorts(g);
@@ -499,8 +506,12 @@ function strikeIcmp(ip, duration) {
   const t0 = Date.now();
   let out = '';
   proc.stdout.on('data', d => { out += String(d); });
-  proc.on('error', e => { strikeFrame(ip, 'icmp', 'error', { error: e.message }); strikeFinish(ip); });
   const prog = setInterval(() => strikeFrame(ip, 'icmp', 'progress', { elapsed: Math.round((Date.now() - t0) / 1000) }), 2000);
+  proc.on('error', e => {
+    clearInterval(prog);               // spawn failure fires 'error', not 'exit' — don't leak the interval
+    strikeFrame(ip, 'icmp', 'error', { error: e.message });
+    strikeFinish(ip);
+  });
   proc.on('exit', () => {
     clearInterval(prog);
     const m = /(\d+) packets transmitted, (\d+) received, ([\d.]+)% packet loss/.exec(out);
@@ -521,7 +532,8 @@ function strikeUdp(ip, port, duration) {
   const rate = 500;                              // pps cap — a slap, not a meltdown
   let sent = 0, unreach = 0;
   const t0 = Date.now();
-  sock.on('message', () => { unreach++; });      // ICMP port-unreachable => empty message
+  // ICMP port-unreachable => empty dgram; a real UDP reply means the port answers.
+  sock.on('message', msg => { if (msg.length === 0) unreach++; });
   sock.bind(0);
   const tick = setInterval(() => {
     try { sock.send(payload, port, ip); sent++; } catch {}

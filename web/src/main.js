@@ -136,7 +136,7 @@ net.addEventListener('event', e => {
 net.addEventListener('strike', e => {
   const m = e.detail;
   hud.onStrike(m);
-  if (m.status === 'start') retorts.spawn(m.ip, m.kind === 'icmp' ? 0xffab2e : m.kind === 'udp' ? 0x7ea6ff : 0x2de0d0);
+  if (m.status === 'start') retorts.spawn(m.ip, m.kind === 'icmp' ? 0xffab2e : m.kind === 'udp' ? 0x7ea6ff : m.kind === 'deny' ? 0xff5566 : 0x2de0d0);
 });
 
 // Debug handle for inspection from the console.

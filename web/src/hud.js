@@ -62,7 +62,7 @@ export class Hud {
     // Counter-strike buttons (delegated — the panel content is rebuilt per IP).
     $('recon').addEventListener('click', e => {
       const b = e.target.closest('[data-strike]');
-      if (b && !b.disabled) this.fireStrike(b.dataset.strike);
+      if (b && !b.disabled) this.fireStrike(b.dataset.strike, b.dataset.variant);
     });
   }
 
@@ -173,7 +173,7 @@ export class Hud {
     const warns = [];
     if (d.geo?.hosting) warns.push('hosting/DC');
     if (d.geo?.proxy) warns.push('proxy/VPN');
-    if (d.ttl?.hint) badges.push(`⏱ TTL ${d.ttl.median} → ${d.ttl.hint} · ~${d.ttl.hops} hops`);
+    if (d.ttl?.hint) badges.push(`⏱ TTL ${d.ttl.median} → ${d.ttl.hint} · ~${d.ttl.hops} hops${d.ttl.distant ? ' ⚠ far' : ''}`);
 
     const hitRow = h => {
       const cls = h.status < 400 ? 'ok' : h.status < 500 ? 'warn' : 'err';
@@ -208,11 +208,18 @@ export class Hud {
       </div>
       <div class="r-section">
         <div class="sub">Counter-strike · fire back from this host</div>
-        <div class="strike-btns">
+        <div class="strike-btns${d.ttl?.distant ? ' spoofed' : ''}">
           <button class="strike-btn" data-strike="nmap" title="nmap top-100 + service versions (+ OS via sudo)">🔎 FINGERPRINT</button>
+          <button class="strike-btn" data-strike="nmap" data-variant="deep" title="nmap top-1000 + service versions (slower)">🔎 DEEP SCAN</button>
+          <button class="strike-btn" data-strike="nmap" data-variant="vuln" title="nmap known-vuln scripts on the top ports">🔎 VULN SCRIPTS</button>
           <button class="strike-btn" data-strike="icmp" title="ping -f for 15s">💥 ICMP FLOOD</button>
           <button class="strike-btn" data-strike="udp" title="UDP flood at the port they were probing">💥 UDP <span class="udp-port">:${this.lastDpt.get(d.ip) ?? 53}</span></button>
+          <button class="strike-btn" data-strike="knock" title="TCP-connect to the port they were probing — real host?">🔔 KNOCK</button>
+          <button class="strike-btn" data-strike="trace" title="tracepath walk to them, hop by hop">🧭 TRACE</button>
+          <button class="strike-btn" data-strike="report" title="GreyNoise + AbuseIPDB reputation lookup">📋 REPORT</button>
+          <button class="strike-btn" data-strike="deny" title="nftables drop on this host for 30s (self-expires)">⛔ DENY</button>
         </div>
+        ${d.ttl?.distant ? `<div class="r-warn-note">⚠ TTL says ~${d.ttl.hops} hops away — likely spoofed or a DC relay; strikes may be wasted</div>` : ''}
         <pre class="strike-log" hidden></pre>
       </div>`;
     if (!d.serpPending) return;
@@ -230,16 +237,21 @@ export class Hud {
   }
 
   // ------------------------------------------------------- counter-strike
-  async fireStrike(kind) {
+  async fireStrike(kind, variant) {
     const ip = this.reconIp;
     if (!ip) return;
     const port = this.lastDpt.get(ip) ?? 53;
     this.setStrikeBusy(true);
-    this.logStrike(`▶ ${kind === 'nmap' ? 'nmap -Pn -sV' : kind === 'icmp' ? 'ping -f' : `udp flood :${port}`} vs ${ip} …`);
+    const launch = {
+      nmap: variant === 'deep' ? 'nmap --top-ports 1000' : variant === 'vuln' ? 'nmap --script=vuln' : 'nmap -Pn -sV',
+      icmp: 'ping -f', knock: `tcp knock :${port}`, trace: 'tracepath -n',
+      report: 'registry report', deny: 'nftables deny 30s', udp: `udp flood :${port}`,
+    }[kind];
+    this.logStrike(`▶ ${launch} vs ${ip} …`);
     try {
       const r = await fetch('/api/strike', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ ip, kind, port }),
+        body: JSON.stringify({ ip, kind, port, variant, duration: kind === 'deny' ? 30 : undefined }),
       });
       const d = await r.json();
       if (!r.ok) { this.logStrike(`⚠ ${d.error ?? r.status}`); this.setStrikeBusy(false); }
@@ -252,7 +264,9 @@ export class Hud {
   onStrike(m) {
     if (m.ip !== this.reconIp) return;
     if (m.status === 'start') { this.setStrikeBusy(true); this.retort(); }
-    else if (m.status === 'progress') this.logStrike(this.strikeProgress(m), { replace: m.kind !== 'nmap' });
+    // Gauge lines (icmp/udp/knock) overwrite their own row; console streams
+    // (nmap) and hop-by-hop walks (trace) append.
+    else if (m.status === 'progress') this.logStrike(this.strikeProgress(m), { replace: ['icmp', 'udp', 'knock'].includes(m.kind) });
     else if (m.status === 'error') { this.setStrikeBusy(false); this.logStrike(`⚠ ${m.data?.error ?? 'strike failed'}`); }
     else if (m.status === 'done') {
       this.setStrikeBusy(false);
@@ -264,6 +278,8 @@ export class Hud {
   strikeProgress(m) {
     if (m.kind === 'nmap') return `  ${m.data.line}`;
     if (m.kind === 'icmp') return `  flooding … ${m.data.elapsed}s`;
+    if (m.kind === 'knock') return `  knock ${m.data.attempt}/${m.data.of} → ${m.data.result}`;
+    if (m.kind === 'trace') return `  hop ${m.data.hop}: ${m.data.addr}  ${m.data.rtt} ms`;
     return `  sent ${fmt(m.data.sent)} · ~${fmt(m.data.pps)} pps${m.data.unreach ? ` · icmp-err ${fmt(m.data.unreach)}` : ''}`;
   }
 
@@ -277,6 +293,13 @@ export class Hud {
       return `✔ done in ${(d.ms / 1000).toFixed(0)}s${os} · ${n} open port${n === 1 ? '' : 's'}${d.escalated ? ' (sudo -O)' : ''}`;
     }
     if (m.kind === 'icmp') return d.sent != null ? `✔ ${fmt(d.sent)} sent · ${fmt(d.recv)} back · ${d.lossPct}% loss · ~${fmt(d.pps)} pps` : `✔ ended${d.note ? ` (${d.note})` : ''}`;
+    if (m.kind === 'knock') return `✔ ${d.open}/${d.attempts} open on :${d.port} — ${d.note}`;
+    if (m.kind === 'trace') {
+      const last = d.hops?.at(-1);
+      return `✔ ${d.hops?.length ?? 0} hops via ${d.tool}${d.timedOut ? ' (timed out)' : ''} · ${d.reached ? `target reached @ ${last?.rtt ?? '?'} ms` : 'route not reached (target silent)'}`;
+    }
+    if (m.kind === 'report') return `✔ ${d.note}${d.abuseScore != null ? ` · abuseipdb ${d.abuseScore}%` : ''}`;
+    if (m.kind === 'deny') return `✔ ${d.note}`;
     return `✔ ${d.note ?? ''} · ${fmt(d.sent)} sent · ~${fmt(d.pps)} pps`;
   }
 
@@ -284,6 +307,10 @@ export class Hud {
     const d = m.data ?? {};
     if (m.kind === 'nmap') return `⚔ ${m.ip}: ${d.openPorts?.length ?? 0} open ports${d.os ? ` · ${d.os.name}` : ''}`;
     if (m.kind === 'icmp') return `⚔ ${m.ip}: ${fmt(d.sent ?? 0)} icmp pings at ~${fmt(d.pps ?? 0)} pps`;
+    if (m.kind === 'knock') return `⚔ ${m.ip}: :${d.port} ${d.open ? 'is open — real host' : 'did not answer'}`;
+    if (m.kind === 'trace') return `⚔ ${m.ip}: ${d.hops?.length ?? 0} hops out to them`;
+    if (m.kind === 'report') return `⚔ ${m.ip}: ${d.note}`;
+    if (m.kind === 'deny') return `⚔ ${m.ip}: locked out ${d.seconds}s`;
     return `⚔ ${m.ip}: flooded their :${d.port ?? '?'} · ${fmt(d.sent ?? 0)} packets`;
   }
 

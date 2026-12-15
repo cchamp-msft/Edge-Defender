@@ -1,0 +1,22 @@
+# Edge-Defender's cluster pieces. Apply with scripts/k8s-deploy.sh (it checks the cluster
+# first, and applies the local overlay in .local/k8s/ when there is one). They plug into a
+# shared observability stack through its discovery labels, so that stack needs no change:
+#   - goflow2 pods carry the log-collection opt-in labels, so Alloy ships them to Loki as {job="flows"}
+#   - the dashboard ConfigMap carries grafana_dashboard=1, so the Grafana sidecar imports it
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - namespace.yaml
+  - goflow2.yaml
+configMapGenerator:
+  - name: edge-defender-dashboard-udm-network
+    namespace: edge-defender
+    files:
+      - dashboards/udm-network.json
+    options:
+      disableNameSuffixHash: true
+      labels:
+        grafana_dashboard: "1"
+        app.kubernetes.io/part-of: edge-defender
+      annotations:
+        grafana_folder: Network

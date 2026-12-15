@@ -1,0 +1,29 @@
+[
+ {
+  "id": "A",
+  "label": "model on host-a",
+  "host": "host-a.example",
+  "base": "http://host-a.example:8000/v1",
+  "model": "org/model-name"
+ },
+ {
+  "id": "B",
+  "label": "diffusion LM on host-b (rejects sampling params)",
+  "host": "host-b.example",
+  "base": "http://host-b.example:8001/v1",
+  "model": "served-name",
+  "noSampling": true
+ },
+ {
+  "id": "B2",
+  "label": "same server, thinking off",
+  "host": "host-b.example",
+  "base": "http://host-b.example:8001/v1",
+  "model": "served-name",
+  "extraBody": {
+   "chat_template_kwargs": {
+    "enable_thinking": false
+   }
+  }
+ }
+]

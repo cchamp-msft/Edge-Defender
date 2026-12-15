@@ -1,0 +1,23 @@
+{
+  "name": "edge-defender",
+  "private": true,
+  "license": "MIT",
+  "version": "0.1.0",
+  "description": "Gamified live visualization of the UDM Pro Max firewall edge — real denied packets become a robot horde breaking against your energy shield.",
+  "type": "module",
+  "workspaces": [
+    "server",
+    "web"
+  ],
+  "scripts": {
+    "dev": "concurrently -n bridge,web -c cyan,magenta \"npm run dev -w server\" \"npm run dev -w web\"",
+    "build": "npm run build -w web",
+    "start": "npm run start -w server",
+    "demo:up": "docker compose up -d --build",
+    "demo:down": "docker compose down",
+    "demo:logs": "docker compose logs -f --tail 50"
+  },
+  "devDependencies": {
+    "concurrently": "^10.1.0"
+  }
+}

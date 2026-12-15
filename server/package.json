@@ -1,0 +1,13 @@
+{
+  "name": "edge-defender-server",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "scripts": {
+    "dev": "node src/index.mjs",
+    "start": "node src/index.mjs"
+  },
+  "dependencies": {
+    "ws": "^8.23.2"
+  }
+}

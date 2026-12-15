@@ -1,0 +1,52 @@
+# Demo stack: the bridge (serving the built scene) + its Cloudflare Tunnel.
+#   npm run demo:up     build + start, http://localhost:8123 and the tunnel's public hostname
+#   npm run demo:down   stop and remove both; nothing keeps running
+# No restart-on-boot: on-failure only recovers crashes while the demo is up.
+# The tunnel token comes from scripts/cloudflare-tunnel.sh (.local/, gitignored).
+name: edge-defender
+services:
+  bridge:
+    build:
+      context: .
+      args:
+        EDGE_PUBLIC_URL: ${EDGE_PUBLIC_URL:-}
+    image: edge-defender:local
+    container_name: edge-defender-bridge
+    restart: on-failure
+    ports:
+      - "8123:8123"           # LAN viewing; the tunnel reaches it over the compose network
+    # Docker Desktop's default upstream answers no PTR queries, which blanks
+    # the reverse-DNS line in recon; explicit resolvers fix it.
+    dns: [1.1.1.1, 8.8.8.8]
+    # Host paths come from .env (see .env.example). Both files must exist (Docker
+    # would create a directory in their place); for plain syslog mode drop the
+    # volumes and environment and publish 5514/udp.
+    environment:
+      EDGE_KUBECONFIG: /run/edge/kubeconfig
+      EDGE_SERPAPI_KEY_FILE: /run/edge/serpapi-key
+      EDGE_LOKI_NAMESPACE: ${EDGE_LOKI_NAMESPACE:-observability}
+      EDGE_LOKI_SERVICE: ${EDGE_LOKI_SERVICE:-loki}
+    volumes:
+      # Loki mode: kubeconfig for the port-forward and the recon ingress lookup.
+      - ${EDGE_KUBECONFIG:?set EDGE_KUBECONFIG in .env}:/run/edge/kubeconfig:ro
+      # SerpAPI key: Google results in the (local-only) IP recon panel.
+      - ${EDGE_SERPAPI_KEY_FILE:?set EDGE_SERPAPI_KEY_FILE in .env}:/run/edge/serpapi-key:ro
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8123/healthz').then(r => process.exit(r.ok ? 0 : 1), () => process.exit(1))"]
+      interval: 10s
+      timeout: 3s
+      start_period: 5s
+
+  cloudflared:
+    image: cloudflare/cloudflared:latest
+    container_name: edge-defender-tunnel
+    restart: on-failure
+    command: tunnel --no-autoupdate run --token-file /run/secrets/tunnel_token
+    secrets: [tunnel_token]
+    depends_on:
+      bridge:
+        condition: service_healthy
+
+secrets:
+  tunnel_token:
+    file: .local/edge-defender-tunnel-token

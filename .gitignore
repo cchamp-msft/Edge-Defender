@@ -1,0 +1,18 @@
+node_modules/
+dist/
+.env
+*.log
+meshy_output/
+.tasks.json
+
+# llm-bench raw outputs (keep summaries by hand if wanted)
+reports/llm-bench/*/
+reports/llm-bench/run.log
+
+.local/
+
+# local-only config (real hosts, endpoints)
+tools/llm-bench/endpoints.local.json
+
+# benchmark inputs are built locally from your own quarantine evidence
+tools/llm-bench/materials/

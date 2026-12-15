@@ -1,0 +1,363 @@
+{
+  "annotations": {
+    "list": []
+  },
+  "editable": true,
+  "schemaVersion": 39,
+  "title": "UDM Pro Max — Network",
+  "uid": "udm-network",
+  "tags": ["udm", "network", "syslog"],
+  "timezone": "browser",
+  "time": {
+    "from": "now-6h",
+    "to": "now"
+  },
+  "templating": {
+    "list": []
+  },
+  "panels": [
+    {
+      "type": "stat",
+      "title": "WAN drops",
+      "id": 1,
+      "gridPos": { "h": 4, "w": 6, "x": 0, "y": 0 },
+      "description": "Packets dropped by the WAN_LOCAL 'Block All Other Traffic' rule in the selected range — unsolicited internet traffic (mostly scanners).",
+      "datasource": { "type": "loki", "uid": "loki" },
+      "fieldConfig": {
+        "defaults": {
+          "color": { "mode": "fixed", "fixedColor": "text" },
+          "unit": "short"
+        }
+      },
+      "options": {
+        "graphMode": "none",
+        "colorMode": "value",
+        "reduceOptions": { "calcs": ["lastNotNull"] }
+      },
+      "targets": [
+        {
+          "expr": "sum(count_over_time({job=\"udm\"} |= \"[WAN_LOCAL-D-\" [$__range]))",
+          "instant": true,
+          "queryType": "instant",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "type": "stat",
+      "title": "Unique scanning IPs",
+      "id": 2,
+      "gridPos": { "h": 4, "w": 6, "x": 6, "y": 0 },
+      "description": "Distinct source IPs behind the WAN drops in the selected range.",
+      "datasource": { "type": "loki", "uid": "loki" },
+      "fieldConfig": {
+        "defaults": {
+          "color": { "mode": "fixed", "fixedColor": "text" },
+          "unit": "short"
+        }
+      },
+      "options": {
+        "graphMode": "none",
+        "colorMode": "value",
+        "reduceOptions": { "calcs": ["lastNotNull"] }
+      },
+      "targets": [
+        {
+          "expr": "count(sum by (src) (count_over_time({job=\"udm\"} |= \"[WAN_LOCAL-D-\" | regexp \"SRC=(?P<src>[^ ]+)\" [$__range])))",
+          "instant": true,
+          "queryType": "instant",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "type": "stat",
+      "title": "Port-forward hits (DNAT)",
+      "id": 3,
+      "gridPos": { "h": 4, "w": 6, "x": 12, "y": 0 },
+      "description": "PREROUTING DNAT rule matches — inbound connections actually accepted through a port forward. Worth glancing at: this is your real exposure being used.",
+      "datasource": { "type": "loki", "uid": "loki" },
+      "fieldConfig": {
+        "defaults": {
+          "color": { "mode": "fixed", "fixedColor": "text" },
+          "unit": "short"
+        }
+      },
+      "options": {
+        "graphMode": "none",
+        "colorMode": "value",
+        "reduceOptions": { "calcs": ["lastNotNull"] }
+      },
+      "targets": [
+        {
+          "expr": "sum(count_over_time({job=\"udm\"} |= \"-DNAT-\" [$__range]))",
+          "instant": true,
+          "queryType": "instant",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "type": "stat",
+      "title": "Syslog volume",
+      "id": 4,
+      "gridPos": { "h": 4, "w": 6, "x": 18, "y": 0 },
+      "description": "Total UDM syslog lines ingested in the selected range — the size of the firehose.",
+      "datasource": { "type": "loki", "uid": "loki" },
+      "fieldConfig": {
+        "defaults": {
+          "color": { "mode": "fixed", "fixedColor": "text" },
+          "unit": "short"
+        }
+      },
+      "options": {
+        "graphMode": "none",
+        "colorMode": "value",
+        "reduceOptions": { "calcs": ["lastNotNull"] }
+      },
+      "targets": [
+        {
+          "expr": "sum(count_over_time({job=\"udm\"} [$__range]))",
+          "instant": true,
+          "queryType": "instant",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "type": "timeseries",
+      "title": "Security events over time",
+      "id": 5,
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 4 },
+      "description": "WAN drops (scanners hitting the block rule) and DNAT port-forward accepts. Low-volume, high-signal — kept off the LAN-chatter axis on purpose.",
+      "datasource": { "type": "loki", "uid": "loki" },
+      "fieldConfig": {
+        "defaults": {
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 2,
+            "fillOpacity": 8,
+            "pointSize": 5,
+            "showPoints": "never"
+          },
+          "unit": "short"
+        },
+        "overrides": [
+          {
+            "matcher": { "id": "byName", "options": "WAN dropped" },
+            "properties": [{ "id": "color", "value": { "mode": "fixed", "fixedColor": "red" } }]
+          },
+          {
+            "matcher": { "id": "byName", "options": "DNAT accepted" },
+            "properties": [{ "id": "color", "value": { "mode": "fixed", "fixedColor": "blue" } }]
+          }
+        ]
+      },
+      "options": {
+        "legend": { "displayMode": "list", "placement": "bottom", "showLegend": true },
+        "tooltip": { "mode": "multi", "sort": "desc" }
+      },
+      "targets": [
+        {
+          "expr": "sum(count_over_time({job=\"udm\"} |= \"[WAN_LOCAL-D-\" [$__auto]))",
+          "legendFormat": "WAN dropped",
+          "refId": "A"
+        },
+        {
+          "expr": "sum(count_over_time({job=\"udm\"} |= \"-DNAT-\" [$__auto]))",
+          "legendFormat": "DNAT accepted",
+          "refId": "B"
+        }
+      ]
+    },
+    {
+      "type": "timeseries",
+      "title": "Firewall log volume by chain",
+      "id": 6,
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 4 },
+      "description": "All rule-tagged lines grouped by chain (LAN_LOCAL is the mDNS/multicast chatter that dominates the firehose). A new chain appearing here means a new logging rule matched.",
+      "datasource": { "type": "loki", "uid": "loki" },
+      "fieldConfig": {
+        "defaults": {
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 2,
+            "fillOpacity": 8,
+            "showPoints": "never",
+            "stacking": { "mode": "none" }
+          },
+          "unit": "short"
+        }
+      },
+      "options": {
+        "legend": { "displayMode": "list", "placement": "bottom", "showLegend": true },
+        "tooltip": { "mode": "multi", "sort": "desc" }
+      },
+      "targets": [
+        {
+          "expr": "sum by (chain) (count_over_time({job=\"udm\"} | regexp \"\\\\[(?P<chain>[A-Z_]+)-[A-Z]+-\\\\d+\\\\]\" | chain != \"\" [$__auto]))",
+          "legendFormat": "{{chain}}",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "type": "bargauge",
+      "title": "Top denied IPs (WAN drops)",
+      "id": 7,
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 20 },
+      "description": "Source IPs most often dropped at the WAN in the selected range.",
+      "datasource": { "type": "loki", "uid": "loki" },
+      "fieldConfig": {
+        "defaults": {
+          "color": { "mode": "fixed", "fixedColor": "red" },
+          "unit": "short"
+        }
+      },
+      "options": {
+        "displayMode": "basic",
+        "orientation": "horizontal",
+        "reduceOptions": { "values": true },
+        "showUnfilled": true
+      },
+      "targets": [
+        {
+          "expr": "topk(10, sum by (src) (count_over_time({job=\"udm\"} |= \"[WAN_LOCAL-D-\" | regexp \"SRC=(?P<src>[^ ]+)\" [$__range])))",
+          "legendFormat": "{{src}}",
+          "instant": true,
+          "queryType": "instant",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "type": "bargauge",
+      "title": "Top targeted ports (WAN drops)",
+      "id": 8,
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 20 },
+      "description": "Destination ports the dropped WAN traffic was probing for.",
+      "datasource": { "type": "loki", "uid": "loki" },
+      "fieldConfig": {
+        "defaults": {
+          "color": { "mode": "fixed", "fixedColor": "red" },
+          "unit": "short"
+        }
+      },
+      "options": {
+        "displayMode": "basic",
+        "orientation": "horizontal",
+        "reduceOptions": { "values": true },
+        "showUnfilled": true
+      },
+      "targets": [
+        {
+          "expr": "topk(10, sum by (dpt) (count_over_time({job=\"udm\"} |= \"[WAN_LOCAL-D-\" | regexp \"PROTO=(?P<proto>[A-Z0-9]+) SPT=[0-9]+ DPT=(?P<dpt>[0-9]+)\" | dpt != \"\" [$__range])))",
+          "legendFormat": "{{dpt}}",
+          "instant": true,
+          "queryType": "instant",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "type": "bargauge",
+      "title": "Top LAN talkers (logged local traffic)",
+      "id": 9,
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 12 },
+      "description": "Source IPs behind the LAN_LOCAL chatter (mostly mDNS/multicast). A device suddenly climbing this list is worth a look.",
+      "datasource": { "type": "loki", "uid": "loki" },
+      "fieldConfig": {
+        "defaults": {
+          "color": { "mode": "fixed", "fixedColor": "blue" },
+          "unit": "short"
+        }
+      },
+      "options": {
+        "displayMode": "basic",
+        "orientation": "horizontal",
+        "reduceOptions": { "values": true },
+        "showUnfilled": true
+      },
+      "targets": [
+        {
+          "expr": "topk(10, sum by (src) (count_over_time({job=\"udm\"} |= \"[LAN_LOCAL-\" | regexp \"SRC=(?P<src>[^ ]+)\" [$__range])))",
+          "legendFormat": "{{src}}",
+          "instant": true,
+          "queryType": "instant",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "type": "bargauge",
+      "title": "Top inbound accepted IPs (DNAT + WAN_IN)",
+      "id": 12,
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 12 },
+      "description": "External source IPs whose traffic was actually accepted inbound — port-forward (DNAT) and WAN_IN allows. This is your real exposure being used; an unfamiliar IP here matters more than any number of drops.",
+      "datasource": { "type": "loki", "uid": "loki" },
+      "fieldConfig": {
+        "defaults": {
+          "color": { "mode": "fixed", "fixedColor": "blue" },
+          "unit": "short"
+        }
+      },
+      "options": {
+        "displayMode": "basic",
+        "orientation": "horizontal",
+        "reduceOptions": { "values": true },
+        "showUnfilled": true
+      },
+      "targets": [
+        {
+          "expr": "topk(10, sum by (src) (count_over_time({job=\"udm\"} |~ \"\\\\[(WAN_IN-RET|PREROUTING-DNAT)-\" | regexp \"SRC=(?P<src>[^ ]+)\" [$__range])))",
+          "legendFormat": "{{src}}",
+          "instant": true,
+          "queryType": "instant",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "type": "logs",
+      "title": "Audit & client events (CEF)",
+      "id": 10,
+      "gridPos": { "h": 9, "w": 12, "x": 0, "y": 28 },
+      "description": "UniFi application events: admin logins, config changes, client connect/disconnect. Low volume, high signal.",
+      "datasource": { "type": "loki", "uid": "loki" },
+      "options": {
+        "showTime": true,
+        "wrapLogMessage": true,
+        "sortOrder": "Descending",
+        "enableLogDetails": true,
+        "dedupStrategy": "none"
+      },
+      "targets": [
+        {
+          "expr": "{job=\"udm\"} |= \"CEF:\"",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "type": "logs",
+      "title": "Recent WAN drops",
+      "id": 11,
+      "gridPos": { "h": 9, "w": 12, "x": 12, "y": 28 },
+      "description": "Raw log lines for traffic dropped at the WAN — SRC, PROTO, DPT visible inline.",
+      "datasource": { "type": "loki", "uid": "loki" },
+      "options": {
+        "showTime": true,
+        "wrapLogMessage": true,
+        "sortOrder": "Descending",
+        "enableLogDetails": true,
+        "dedupStrategy": "none"
+      },
+      "targets": [
+        {
+          "expr": "{job=\"udm\"} |= \"[WAN_LOCAL-D-\"",
+          "refId": "A"
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,85 @@
+# NetFlow/IPFIX collector for the UDM Pro Max's flow export.
+#
+# The gateway exports IPFIX (v10) to <node>:2055/udp. goflow2 decodes each record to one JSON
+# line on stdout. The cluster's log collector (an Alloy DaemonSet here) tails it because of the
+# opt-in pod labels below and ships it to Loki as {job="flows"}, which is what
+# tools/quarantine-report.mjs reads. One replica is pinned to the node the gateway sends to. It
+# uses a UDP hostPort, so no LoadBalancer or NodePort is involved.
+#
+# The label keys and the node name below are placeholders: set the ones your cluster uses in a
+# local overlay (see "Cluster pieces" in the README) rather than editing this file.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: goflow2
+  namespace: edge-defender
+  labels:
+    app.kubernetes.io/name: goflow2
+    app.kubernetes.io/part-of: edge-defender
+spec:
+  replicas: 1
+  # hostPort: two pods on the same node can't both bind 2055, so replace the old pod first.
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: goflow2
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: goflow2
+        app.kubernetes.io/part-of: edge-defender
+        # Opt in to cluster log collection; use the label keys your collector discovers.
+        logs.example.org/collect: "true"
+        logs.example.org/job: flows
+    spec:
+      nodeSelector:
+        kubernetes.io/hostname: flow-collector-node
+      tolerations:
+        - key: node-role.kubernetes.io/control-plane
+          operator: Exists
+          effect: NoSchedule
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65534
+        runAsGroup: 65534
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: goflow2
+          image: "netsampler/goflow2:v2.2.6"
+          imagePullPolicy: IfNotPresent
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+            readOnlyRootFilesystem: true
+          args:
+            # netflow:// handles NetFlow v5/v9 and IPFIX on one socket.
+            - -listen=netflow://:2055
+            - -format=json
+            # transport "file" with no destination = stdout (one JSON object per line),
+            # which is exactly what the Alloy pod-log tail wants.
+            - -transport=file
+            - -addr=:8080
+          ports:
+            - name: netflow
+              containerPort: 2055
+              hostPort: 2055
+              protocol: UDP
+            - name: metrics
+              containerPort: 8080
+              protocol: TCP
+          readinessProbe:
+            httpGet:
+              path: /metrics
+              port: metrics
+            initialDelaySeconds: 3
+            periodSeconds: 15
+          resources:
+            requests:
+              cpu: 25m
+              memory: 64Mi
+            limits:
+              cpu: 500m
+              memory: 256Mi

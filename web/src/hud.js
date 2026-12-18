@@ -1,6 +1,8 @@
 // DOM HUD: mirrors the Grafana dashboard panels — stats, most-wanted denied
 // IPs, targeted ports, and a live event ticker.
 
+import { tableFor } from './themes.js';
+
 const $ = id => document.getElementById(id);
 const fmt = n => n >= 1e6 ? (n / 1e6).toFixed(1) + 'M' : n >= 1e3 ? (n / 1e3).toFixed(1) + 'k' : String(n);
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -36,6 +38,7 @@ export class Hud {
       }
       document.body.classList.toggle('sheet-open', opening);
       $('recon').classList.remove('open');
+      $('look').classList.remove('open');
     });
     // Click any IP/port to copy it (text is also selectable for drag-copy).
     // Clicking an IP additionally opens the recon drill-down panel.
@@ -51,7 +54,40 @@ export class Hud {
       else if (el.dataset.port) this.openPortRecon(el.dataset.port);
     });
     $('recon-close').addEventListener('click', () => $('recon').classList.remove('open'));
-    addEventListener('keydown', e => { if (e.key === 'Escape') $('recon').classList.remove('open'); });
+    addEventListener('keydown', e => { if (e.key === 'Escape') { $('recon').classList.remove('open'); $('look').classList.remove('open'); } });
+  }
+
+  // The look picker: one row of chips per choice (space / home / invaders),
+  // built from the tables in themes.js. onPick(kind, value) applies it.
+  initLook(look, onPick) {
+    const panel = $('look');
+    const render = () => {
+      for (const row of panel.querySelectorAll('[data-kind]')) {
+        const kind = row.dataset.kind;
+        row.querySelector('.chips').innerHTML = Object.entries(tableFor(kind)).map(([id, o]) =>
+          `<button data-pick="${esc(id)}" title="${esc(o.blurb)}"${look[kind] === id ? ' class="on"' : ''}>${esc(o.label)}</button>`).join('');
+      }
+    };
+    render();
+    panel.addEventListener('click', e => {
+      const btn = e.target.closest('[data-pick]');
+      if (!btn) return;
+      const kind = btn.closest('[data-kind]').dataset.kind;
+      if (look[kind] === btn.dataset.pick) return;
+      Promise.resolve(onPick(kind, btn.dataset.pick)).then(render);
+    });
+    $('look-btn').addEventListener('click', () => {
+      const opening = !panel.classList.contains('open');
+      panel.classList.toggle('open', opening);
+      if (!opening) return;
+      // Phones: it shares the bottom-sheet slot with the data panels.
+      for (const b of $('tabs').querySelectorAll('[data-sheet]')) {
+        b.classList.remove('active');
+        $(b.dataset.sheet).classList.remove('open');
+      }
+      document.body.classList.remove('sheet-open');
+    });
+    $('look-close').addEventListener('click', () => panel.classList.remove('open'));
   }
 
   // Who is hammering this port? Top denied sources — each row pivots into

@@ -42,6 +42,28 @@ collapse into one strip, the feed shows the latest three lines, and Most
 Wanted / Ports / Admitted move behind a bottom tab bar as sheets (tap a tab to
 open, again to close). The camera backs off in portrait so the shield fits.
 
+## Looks (optional)
+
+The **◐ look** button opens a picker with three independent choices. They are
+cosmetic only: which log line becomes which actor never changes. The first
+option in each row is the original scene and stays the default.
+
+| Pick | Options |
+| --- | --- |
+| Space | **Original** (teal and violet nebula) · **Rose nebula** (brighter, rose/amber/ice) · **Deep space** (near-black, a third of the stars, no planets, thin belt) |
+| Home | **Core station** (the Meshy station) · **Homeworld** (procedural planet; its night-side city lights brighten with LAN activity) · **Storm cell** (a dark cloud that answers every denied packet with a lightning bolt out to the point of impact) |
+| Invaders | **Scanner bots** (the ship models) · **Meteor storm** (burning rock, repeat offenders are boulders) · **Rogue moons** (small worlds, one colour per source IP, repeat offenders are ringed giants) |
+
+A pick applies live and is remembered in the browser (`localStorage`). A link
+can force one, which wins over the saved choice:
+`?space=deep&home=storm&invaders=moons` (ids are in `web/src/themes.js`). To
+add a space theme, add an entry to `SPACES` there; it is all numbers.
+
+The Homeworld and Meteor storm follow
+[netsec-defender](https://github.com/Frette69/netsec-defender), a Home
+Assistant card built on this project that swaps the station for an Earth and
+the bots for meteors.
+
 ## Architecture
 
 The bridge ingests the UDM's syslog from one of two sources:
@@ -287,8 +309,10 @@ server/          bridge (no build step, plain Node)
 web/             Vite + Three.js client
   src/shield.js    hex-cell energy shield shader + impact ripples
   src/swarm.js     defensive drone-swarm ring (LAN energy)
-  src/actors.js    hostiles / couriers / core / gate / worker drones / bursts
+  src/actors.js    hostiles (+ invader skins) / couriers / gate / worker drones / bursts
+  src/home.js      what the shield protects: station / homeworld / storm cell
   src/world.js     nebula, starfield, planets, asteroid belt
+  src/themes.js    the optional looks and how a pick is saved
   public/models/   Meshy GLBs (LFS)
 tools/meshy.mjs  Meshy REST helper (generate / wait / download)
 k8s/             goflow2 IPFIX collector + UDM Grafana dashboard (scripts/k8s-deploy.sh)
@@ -298,3 +322,7 @@ assets/concepts/ concept art + Meshy task ids (LFS for images)
 ## License
 
 MIT, see [LICENSE](LICENSE). The license covers this repository's code, docs and the generated assets (Meshy models, concept art, ambient track).
+
+The meteor rock geometry and ember trail in `web/src/actors.js` are adapted
+from [netsec-defender](https://github.com/Frette69/netsec-defender) (MIT,
+Copyright (c) 2026 the netsec-defender contributors).

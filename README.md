@@ -288,12 +288,35 @@ The five hero models were generated with Meshy via `tools/meshy.mjs`
    (prompts and task ids: `assets/concepts/tasks-t2i.json`, images kept in
    `assets/concepts/`)
 2. `node tools/meshy.mjs i23d assets/concepts/<name>.png` — meshy-6
-   image-to-3D, PBR, ~30k tris (task ids: `assets/concepts/tasks-i23d.json`)
-3. `node tools/meshy.mjs download image-to-3d <task-id> web/public/models`
+   image-to-3D, PBR (task ids: `assets/concepts/tasks-i23d.json`)
+3. `node tools/meshy.mjs download image-to-3d <task-id> assets/models`
+4. `npm run models` — builds the copies the scene downloads, in
+   `web/public/models/` (`tools/compress-models.mjs`, glTF-Transform)
 
-GLBs and concept art are stored with **git LFS**. The scene falls back to
-procedural placeholders for any missing model, so the app runs without LFS
-content too.
+Meshy's output is far heavier than the scene can show (0.35 to 1.4 million
+triangles and four 2K JPEG maps per model), so step 4 welds and simplifies
+each mesh, re-encodes the maps as WebP, and quantizes and Meshopt-compresses
+the geometry:
+
+| Model | Source | Served | Triangles | Maps |
+| --- | --- | --- | --- | --- |
+| `core` | 24.3 MB | 2.9 MB | 491k → 120k | 2048 px |
+| `gate` | 18.9 MB | 1.0 MB | 347k → 60k | 1024 px |
+| `attacker` | 49.6 MB | 1.0 MB | 1370k → 40k | 1024 px |
+| `attacker-heavy` | 25.3 MB | 0.9 MB | 585k → 50k | 1024 px |
+| `courier` | 20.6 MB | 1.1 MB | 380k → 60k | 1024 px |
+| all five | 138.7 MB | 7.0 MB | | |
+
+The budgets are per model, at the top of the script. Nothing in it moves,
+turns or rescales a mesh, and each built file records its source's bounding
+box, which the loader uses to size and centre the model, so a rebuilt model
+sits exactly where the original did. `npm run models -- --check` compares
+the built files with their sources without writing anything, and fails if a
+file is stale or its outline moved.
+
+The source GLBs and the concept art are stored with **git LFS**; the served
+models are ordinary files, so a clone without LFS still gets the real models.
+The scene falls back to procedural placeholders for any model that is missing.
 
 The ambient loop (`web/public/audio/ambient.mp3`) was generated with the local
 image-api `text-to-song` action (ACE-Step 1.5; tags: dark ambient, space,
@@ -313,9 +336,11 @@ web/             Vite + Three.js client
   src/home.js      what the shield protects: station / homeworld / storm cell
   src/world.js     nebula, starfield, planets, asteroid belt
   src/themes.js    the optional looks and how a pick is saved
-  public/models/   Meshy GLBs (LFS)
+  public/models/   the models as served (built by `npm run models`)
 tools/meshy.mjs  Meshy REST helper (generate / wait / download)
+tools/compress-models.mjs  assets/models -> web/public/models
 k8s/             goflow2 IPFIX collector + UDM Grafana dashboard (scripts/k8s-deploy.sh)
+assets/models/   the Meshy GLBs as generated (LFS)
 assets/concepts/ concept art + Meshy task ids (LFS for images)
 ```
 
@@ -324,5 +349,16 @@ assets/concepts/ concept art + Meshy task ids (LFS for images)
 MIT, see [LICENSE](LICENSE). The license covers this repository's code, docs and the generated assets (Meshy models, concept art, ambient track).
 
 The meteor rock geometry and ember trail in `web/src/actors.js` are adapted
-from [netsec-defender](https://github.com/Frette69/netsec-defender) (MIT,
-Copyright (c) 2026 the netsec-defender contributors).
+from [netsec-defender](https://github.com/Frette69/netsec-defender) by
+[Frette69](https://github.com/Frette69) (MIT, Copyright (c) 2026 the
+netsec-defender contributors; its permission notice is the one in
+[LICENSE](LICENSE), word for word). Two ideas come from it as well, written
+afresh here: serving Meshopt-compressed models, and a fixed pool of glow
+lights in place of one light per actor.
+
+The served models are this repository's own Meshy models, rebuilt with
+[glTF-Transform](https://gltf-transform.dev/),
+[meshoptimizer](https://github.com/zeux/meshoptimizer) and
+[sharp](https://sharp.pixelplumbing.com/); those are build-time tools and are
+not redistributed. The web bundle includes three.js and the meshoptimizer
+decoder that ships with it (both MIT).

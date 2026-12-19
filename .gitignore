@@ -5,6 +5,11 @@ dist/
 meshy_output/
 .tasks.json
 
+# reports are built from your own gateway's logs and carry real addresses:
+# nothing under reports/ is tracked unless it is named here
+reports/*
+!reports/llm-bench-*.md
+
 # llm-bench raw outputs (keep summaries by hand if wanted)
 reports/llm-bench/*/
 reports/llm-bench/run.log

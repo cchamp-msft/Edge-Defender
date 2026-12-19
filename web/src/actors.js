@@ -8,10 +8,14 @@
 
 import * as THREE from 'three';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+import { MeshoptDecoder } from 'three/addons/libs/meshopt_decoder.module.js';
 import { SHIELD_RADIUS } from './shield.js';
 import { ipBearing } from './net.js';
 
+// The served models are simplified and Meshopt-compressed copies of the Meshy
+// originals in assets/models (tools/compress-models.mjs).
 const loader = new GLTFLoader();
+loader.setMeshoptDecoder(MeshoptDecoder);
 const modelCache = new Map();
 
 // yawFix aligns the model's nose with local +Z (the axis lookAt points at the
@@ -22,7 +26,12 @@ export async function loadModel(name, targetSize, yawFix = 0) {
   if (modelCache.has(name)) return modelCache.get(name);
   const promise = loader.loadAsync(`/models/${name}.glb`).then(g => {
     const obj = g.scene;
-    const box = new THREE.Box3().setFromObject(obj);
+    // A compressed model carries its source mesh's box, so it is sized and
+    // centred exactly as the original was even where simplifying trimmed it.
+    const src = obj.userData.sourceBounds;
+    const box = src
+      ? new THREE.Box3(new THREE.Vector3(...src.min), new THREE.Vector3(...src.max))
+      : new THREE.Box3().setFromObject(obj);
     const size = box.getSize(new THREE.Vector3()).length() || 1;
     obj.scale.setScalar(targetSize / size);
     const center = box.getCenter(new THREE.Vector3()).multiplyScalar(obj.scale.x);
@@ -91,6 +100,53 @@ function bearingToVec(azimuth, elevation, radius) {
     Math.sin(elevation) * radius,
     Math.cos(elevation) * Math.sin(azimuth) * radius,
   );
+}
+
+// ------------------------------------------------------------------ glow pool
+// A fixed handful of point lights shared by everything in flight. A light per
+// actor changed the scene's light count on every arrival and every kill, and
+// three.js compiles each lit material again for every count it has not seen
+// yet, which froze the picture mid-flood. Here the count never changes: the
+// lights ride whichever actors rank highest and idle at zero intensity.
+// (A fixed pair following the biggest attackers is netsec-defender's idea.)
+const GLOW_FADE = 0.35;             // seconds for a light to come up on a new owner
+class GlowPool {
+  constructor(scene, count, distance) {
+    this.slots = [];
+    for (let i = 0; i < count; i++) {
+      const light = new THREE.PointLight(0xffffff, 0, distance);
+      scene.add(light);
+      this.slots.push({ light, owner: null, level: 0 });
+    }
+    this.top = [];
+  }
+  // actors: [{ mesh, glowRank, glowColor, glow }], higher glowRank first in line.
+  update(actors, dt) {
+    const { slots, top } = this;
+    top.length = 0;
+    for (const a of actors) {
+      let i = top.length;
+      while (i > 0 && top[i - 1].glowRank < a.glowRank) i--;
+      if (i >= slots.length) continue;
+      top.splice(i, 0, a);
+      if (top.length > slots.length) top.pop();
+    }
+    // A light stays with its owner for as long as the owner ranks; freed
+    // lights go to the newcomers and fade in, so nothing pops.
+    for (const s of slots) if (s.owner && !top.includes(s.owner)) s.owner = null;
+    for (const a of top) {
+      if (slots.some(s => s.owner === a)) continue;
+      const s = slots.find(s => !s.owner);
+      s.owner = a; s.level = 0;
+      s.light.color.set(a.glowColor);
+    }
+    for (const s of slots) {
+      if (!s.owner) { s.light.intensity = 0; continue; }
+      s.level = Math.min(1, s.level + dt / GLOW_FADE);
+      s.light.position.copy(s.owner.mesh.position);
+      s.light.intensity = s.owner.glow * s.level;
+    }
+  }
 }
 
 // ------------------------------------------------------------- explosion pool
@@ -297,6 +353,10 @@ export class Hostiles {
     this.active = [];
     this.offenders = new Map(); // src ip -> hit count this session
     this.skin = 'bots';          // themes.js INVADERS; applies to new arrivals
+    // Engine glow. It reddens a ship's own claws and hull as well as what it
+    // passes, so a ship without a light looks darker: four cover the usual
+    // handful in flight, and only a flood leaves the stragglers unlit.
+    this.glows = new GlowPool(scene, 4, 10);
     this.model = null; this.heavyModel = null;
     loadModel('attacker', 3.6, 0).then(m => { this.model = m; });
     loadModel('attacker-heavy', 6.5, 1.4).then(m => { this.heavyModel = m; });
@@ -330,12 +390,9 @@ export class Hostiles {
     mesh.position.copy(start);
     this.scene.add(mesh);
 
-    // Small engine glow.
-    const glow = new THREE.PointLight(fx.glow, heavy ? 3 : 1.2, 10);
-    mesh.add(glow);
-
     this.active.push({
       mesh, ev, speed: speed * (heavy ? 0.6 : 1), heavy, fx,
+      glowColor: fx.glow, glow: heavy ? 3 : 1.2, glowRank: 0,
       wobPh: Math.random() * Math.PI * 2,
       wobAmp: proto === 'UDP' ? 2.2 : 0.7,
       spin: (Math.random() - 0.5) * 2,
@@ -375,6 +432,8 @@ export class Hostiles {
       }
       if (ud.spin) ud.spin.rotation.y += dt * 0.5;
       a.trail.push(p);
+      // Repeat offenders first, then whoever is closest to the shield.
+      a.glowRank = (a.heavy ? 1000 : 0) - dist;
 
       if (dist <= SHIELD_RADIUS + 0.6) {
         this.shield.addImpact(dir, now, 0);
@@ -385,6 +444,7 @@ export class Hostiles {
         this.onKill(a.ev, a.heavy, dir.clone());
       }
     }
+    this.glows.update(this.active, dt);
   }
 }
 
@@ -396,6 +456,7 @@ export class Couriers {
     this.gateAz = Math.PI * 0.22;              // fixed gate bearing
     this.gatePos = bearingToVec(this.gateAz, 0.06, SHIELD_RADIUS + 5.5);
     this.arriveR = 3.2;                        // where a courier docks; the home sets it
+    this.glows = new GlowPool(scene, 2, 8);
     this.model = null;
     loadModel('courier', 1.8, 1.05).then(m => { this.model = m; });
     this.gateGroup = gateGroup;
@@ -411,10 +472,8 @@ export class Couriers {
     const mesh = this.model ? this.model.clone(true) : placeholderCourier();
     mesh.position.copy(start);
     this.scene.add(mesh);
-    const glow = new THREE.PointLight(0x2de0d0, 1.4, 8);
-    mesh.add(glow);
     // Path: start -> gate -> core, as a quadratic-ish two-phase move.
-    this.active.push({ mesh, ev, phase: 0, t: 0, trail: new Trail(this.scene, 0x1fd8c8) });
+    this.active.push({ mesh, ev, phase: 0, t: 0, trail: new Trail(this.scene, 0x1fd8c8), glowColor: 0x2de0d0, glow: 1.4, glowRank: 0 });
   }
 
   update(t, dt, now) {
@@ -428,6 +487,8 @@ export class Couriers {
       p.addScaledVector(d.normalize(), Math.min(dist, speed * dt));
       c.mesh.lookAt(target);
       c.trail.push(p);
+      // Those already through the gate first, then the nearest to it.
+      c.glowRank = c.phase * 1000 - dist;
       if (c.phase === 0 && dist < 1.2) {
         c.phase = 1;
         this.shield.addImpact(p.clone().normalize(), now, 1);   // golden admission ripple
@@ -439,6 +500,7 @@ export class Couriers {
         this.active.splice(i, 1);
       }
     }
+    this.glows.update(this.active, dt);
   }
 }
 

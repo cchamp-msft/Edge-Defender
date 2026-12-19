@@ -42,6 +42,28 @@ collapse into one strip, the feed shows the latest three lines, and Most
 Wanted / Ports / Admitted move behind a bottom tab bar as sheets (tap a tab to
 open, again to close). The camera backs off in portrait so the shield fits.
 
+## Looks (optional)
+
+The **◐ look** button opens a picker with three independent choices. They are
+cosmetic only: which log line becomes which actor never changes. The first
+option in each row is the original scene and stays the default.
+
+| Pick | Options |
+| --- | --- |
+| Space | **Original** (teal and violet nebula) · **Rose nebula** (brighter, rose/amber/ice) · **Deep space** (near-black, a third of the stars, no planets, thin belt) |
+| Home | **Core station** (the Meshy station) · **Homeworld** (procedural planet; its night-side city lights brighten with LAN activity) · **Storm cell** (a dark cloud that answers every denied packet with a lightning bolt out to the point of impact) |
+| Invaders | **Scanner bots** (the ship models) · **Meteor storm** (burning rock, repeat offenders are boulders) · **Rogue moons** (small worlds, one colour per source IP, repeat offenders are ringed giants) |
+
+A pick applies live and is remembered in the browser (`localStorage`). A link
+can force one, which wins over the saved choice:
+`?space=deep&home=storm&invaders=moons` (ids are in `web/src/themes.js`). To
+add a space theme, add an entry to `SPACES` there; it is all numbers.
+
+The Homeworld and Meteor storm follow
+[netsec-defender](https://github.com/Frette69/netsec-defender), a Home
+Assistant card built on this project that swaps the station for an Earth and
+the bots for meteors.
+
 ## Architecture
 
 The bridge ingests the UDM's syslog from one of two sources:
@@ -266,12 +288,35 @@ The five hero models were generated with Meshy via `tools/meshy.mjs`
    (prompts and task ids: `assets/concepts/tasks-t2i.json`, images kept in
    `assets/concepts/`)
 2. `node tools/meshy.mjs i23d assets/concepts/<name>.png` — meshy-6
-   image-to-3D, PBR, ~30k tris (task ids: `assets/concepts/tasks-i23d.json`)
-3. `node tools/meshy.mjs download image-to-3d <task-id> web/public/models`
+   image-to-3D, PBR (task ids: `assets/concepts/tasks-i23d.json`)
+3. `node tools/meshy.mjs download image-to-3d <task-id> assets/models`
+4. `npm run models` — builds the copies the scene downloads, in
+   `web/public/models/` (`tools/compress-models.mjs`, glTF-Transform)
 
-GLBs and concept art are stored with **git LFS**. The scene falls back to
-procedural placeholders for any missing model, so the app runs without LFS
-content too.
+Meshy's output is far heavier than the scene can show (0.35 to 1.4 million
+triangles and four 2K JPEG maps per model), so step 4 welds and simplifies
+each mesh, re-encodes the maps as WebP, and quantizes and Meshopt-compresses
+the geometry:
+
+| Model | Source | Served | Triangles | Maps |
+| --- | --- | --- | --- | --- |
+| `core` | 24.3 MB | 2.9 MB | 491k → 120k | 2048 px |
+| `gate` | 18.9 MB | 1.0 MB | 347k → 60k | 1024 px |
+| `attacker` | 49.6 MB | 1.0 MB | 1370k → 40k | 1024 px |
+| `attacker-heavy` | 25.3 MB | 0.9 MB | 585k → 50k | 1024 px |
+| `courier` | 20.6 MB | 1.1 MB | 380k → 60k | 1024 px |
+| all five | 138.7 MB | 7.0 MB | | |
+
+The budgets are per model, at the top of the script. Nothing in it moves,
+turns or rescales a mesh, and each built file records its source's bounding
+box, which the loader uses to size and centre the model, so a rebuilt model
+sits exactly where the original did. `npm run models -- --check` compares
+the built files with their sources without writing anything, and fails if a
+file is stale or its outline moved.
+
+The source GLBs and the concept art are stored with **git LFS**; the served
+models are ordinary files, so a clone without LFS still gets the real models.
+The scene falls back to procedural placeholders for any model that is missing.
 
 The ambient loop (`web/public/audio/ambient.mp3`) was generated with the local
 image-api `text-to-song` action (ACE-Step 1.5; tags: dark ambient, space,
@@ -287,14 +332,33 @@ server/          bridge (no build step, plain Node)
 web/             Vite + Three.js client
   src/shield.js    hex-cell energy shield shader + impact ripples
   src/swarm.js     defensive drone-swarm ring (LAN energy)
-  src/actors.js    hostiles / couriers / core / gate / worker drones / bursts
+  src/actors.js    hostiles (+ invader skins) / couriers / gate / worker drones / bursts
+  src/home.js      what the shield protects: station / homeworld / storm cell
   src/world.js     nebula, starfield, planets, asteroid belt
-  public/models/   Meshy GLBs (LFS)
+  src/themes.js    the optional looks and how a pick is saved
+  public/models/   the models as served (built by `npm run models`)
 tools/meshy.mjs  Meshy REST helper (generate / wait / download)
+tools/compress-models.mjs  assets/models -> web/public/models
 k8s/             goflow2 IPFIX collector + UDM Grafana dashboard (scripts/k8s-deploy.sh)
+assets/models/   the Meshy GLBs as generated (LFS)
 assets/concepts/ concept art + Meshy task ids (LFS for images)
 ```
 
 ## License
 
 MIT, see [LICENSE](LICENSE). The license covers this repository's code, docs and the generated assets (Meshy models, concept art, ambient track).
+
+The meteor rock geometry and ember trail in `web/src/actors.js` are adapted
+from [netsec-defender](https://github.com/Frette69/netsec-defender) by
+[Frette69](https://github.com/Frette69) (MIT, Copyright (c) 2026 the
+netsec-defender contributors; its permission notice is the one in
+[LICENSE](LICENSE), word for word). Two ideas come from it as well, written
+afresh here: serving Meshopt-compressed models, and a fixed pool of glow
+lights in place of one light per actor.
+
+The served models are this repository's own Meshy models, rebuilt with
+[glTF-Transform](https://gltf-transform.dev/),
+[meshoptimizer](https://github.com/zeux/meshoptimizer) and
+[sharp](https://sharp.pixelplumbing.com/); those are build-time tools and are
+not redistributed. The web bundle includes three.js and the meshoptimizer
+decoder that ships with it (both MIT).

@@ -12,8 +12,10 @@ import { Net } from './net.js';
 import { buildWorld } from './world.js';
 import { buildShield } from './shield.js';
 import { buildSwarm } from './swarm.js';
-import { Hostiles, Couriers, Workers, Bursts, buildCore, buildGate } from './actors.js';
+import { Hostiles, Couriers, Workers, Bursts, buildGate } from './actors.js';
+import { buildHome } from './home.js';
 import { Hud } from './hud.js';
+import { loadLook, saveLook } from './themes.js';
 
 const renderer = new THREE.WebGLRenderer({ antialias: true });
 renderer.setSize(innerWidth, innerHeight);
@@ -73,16 +75,31 @@ addEventListener('resize', () => {
 });
 
 // ----------------------------------------------------------------- build scene
+const look = loadLook();          // space / home / invaders picks (themes.js)
 const hud = new Hud();
-const world = buildWorld(scene);
+const world = buildWorld(scene, look.space);
 const shield = buildShield(scene);
 const swarm = buildSwarm(scene);
 const bursts = new Bursts(scene);
 const workers = new Workers(scene);
-const core = await buildCore(scene);
+const home = await buildHome(scene, look.home, world.sunDir);
 const gate = await buildGate(scene);
-const hostiles = new Hostiles(scene, shield, bursts, (ev, heavy) => { hud.addKill(ev, heavy); hud.zap(); });
+const hostiles = new Hostiles(scene, shield, bursts, (ev, heavy, dir) => {
+  hud.addKill(ev, heavy); hud.zap();
+  home.impact(dir, heavy);        // only the storm cell answers back
+});
+hostiles.skin = look.invaders;
 const couriers = new Couriers(scene, shield, bursts, gate.group);
+couriers.arriveR = home.radius;
+
+// The look panel: every pick applies live and is remembered for next time.
+hud.initLook(look, async (kind, value) => {
+  look[kind] = value;
+  saveLook(look);
+  if (kind === 'space') world.setSpace(value);
+  else if (kind === 'invaders') hostiles.skin = value;
+  else if (kind === 'home') { await home.setHome(value); couriers.arriveR = home.radius; }
+});
 
 // CEF shockwave ring (gold, expands outward on app events).
 const cefRing = new THREE.Mesh(
@@ -114,7 +131,7 @@ net.addEventListener('event', e => {
 });
 
 // Debug handle for inspection from the console.
-window.ED = { scene, swarm, hostiles, couriers, shield, camera, controls };
+window.ED = { scene, swarm, hostiles, couriers, shield, camera, controls, world, home, look };
 window.addEventListener('error', e => (window.ED.errors ??= []).push(String(e.message)));
 
 // ------------------------------------------------------------------- run loop
@@ -129,7 +146,7 @@ renderer.setAnimationLoop(() => {
   shield.setEnergy(swarm.energy());
   swarm.update(t, dt);
   bursts.update(dt);
-  core.update(t);
+  home.update(t, dt, swarm.energy());
   gate.update(t);
   hostiles.update(t, dt, t);
   couriers.update(t, dt, t);

@@ -98,6 +98,19 @@
     .flash { animation: flash .4s ease-out; }
     #sound { pointer-events: auto; right: 16px; bottom: 44px; cursor: pointer; color: var(--dim); background: var(--panel); }
     #sound b { font-weight: inherit; }
+    #look-btn { pointer-events: auto; right: 16px; bottom: 84px; cursor: pointer; color: var(--dim); background: var(--panel); }
+    #look-btn:hover, #sound:hover { color: var(--text); }
+    #look { display: none; right: 16px; bottom: 124px; width: 270px; pointer-events: auto; z-index: 11; }
+    #look.open { display: block; }
+    #look-close { position: absolute; top: 6px; right: 10px; cursor: pointer; color: var(--dim); font-size: 15px; background: none; border: none; }
+    #look-close:hover { color: var(--red); }
+    .look-row { margin-top: 10px; }
+    .look-row .sub { font-size: 10px; }
+    .chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 5px; }
+    .chips button { font: 600 12px 'Rajdhani', system-ui, sans-serif; letter-spacing: 1px; color: var(--dim); background: rgba(255,255,255,.03);
+      border: 1px solid var(--line); border-radius: 3px; padding: 3px 9px; cursor: pointer; }
+    .chips button:hover { color: var(--text); }
+    .chips button.on { color: var(--teal); border-color: rgba(53,224,210,.7); background: rgba(53,224,210,.1); }
     #tabs { display: none; }
 
     /* ---------- phones (portrait, or landscape with little height) ----------
@@ -128,7 +141,7 @@
       #ticker .row:nth-last-child(n+4) { display: none; }   /* latest 3 only */
       #ticker:empty { display: none; }
       body.sheet-open #ticker { display: none; }
-      #tabs { display: flex; gap: 6px; position: absolute; left: var(--g); right: calc(var(--g) * 2 + 52px); bottom: calc(var(--g) + var(--sb)); height: var(--tabs-h); pointer-events: auto; }
+      #tabs { display: flex; gap: 6px; position: absolute; left: var(--g); right: calc(var(--g) * 3 + 104px); bottom: calc(var(--g) + var(--sb)); height: var(--tabs-h); pointer-events: auto; }
       #tabs button { flex: 1; min-width: 0; font: 600 12px 'Rajdhani', system-ui, sans-serif; letter-spacing: 1.5px; text-transform: uppercase;
         color: var(--dim); background: var(--panel); border: 1px solid var(--line); border-radius: 4px; backdrop-filter: blur(4px); }
       #tabs button.active.red { color: var(--red); border-color: rgba(255,59,78,.6); }
@@ -137,6 +150,10 @@
       #sound { right: var(--g); bottom: calc(var(--g) + var(--sb)); width: 52px; height: var(--tabs-h); padding: 0; font-size: 18px; text-align: center; }
       #sound .lbl { display: none; }
       #sound.on { color: var(--teal); border-color: rgba(53,224,210,.6); }
+      #look-btn { right: calc(var(--g) * 2 + 52px); bottom: calc(var(--g) + var(--sb)); width: 52px; height: var(--tabs-h); padding: 0; font-size: 18px; text-align: center; }
+      #look-btn .lbl { display: none; }
+      #look { left: var(--g); right: var(--g); width: auto; bottom: calc(var(--tabs-h) + var(--sb) + var(--g) * 2); z-index: 20; background: rgba(6, 16, 24, 0.92); }
+      .chips button { font-size: 14px; padding: 7px 12px; }
       #recon { left: var(--g); right: var(--g); width: auto; top: calc(var(--g) + var(--st)); max-height: calc(100% - var(--tabs-h) - var(--st) - var(--sb) - var(--g) * 4); z-index: 20; background: rgba(6, 16, 24, 0.92); }
       .r-kv { grid-template-columns: 80px 1fr; }
       #recon-close { font-size: 22px; padding: 4px 8px; }
@@ -186,6 +203,14 @@
     <div class="panel" id="ticker"></div>
     <div id="hint" class="sub">drag to orbit · scroll to zoom · auto-orbit resumes after 8s</div>
     <button id="sound" class="panel sub"><span class="ico">♪</span><span class="lbl"> sound: <b id="sound-state">off</b></span></button>
+    <button id="look-btn" class="panel sub"><span class="ico">◐</span><span class="lbl"> look</span></button>
+    <div class="panel" id="look">
+      <button id="look-close">✕</button>
+      <div class="sub">Look · cosmetic only</div>
+      <div class="look-row" data-kind="space"><div class="sub">Space</div><div class="chips"></div></div>
+      <div class="look-row" data-kind="home"><div class="sub">Home</div><div class="chips"></div></div>
+      <div class="look-row" data-kind="invaders"><div class="sub">Invaders</div><div class="chips"></div></div>
+    </div>
     <nav id="tabs">
       <button data-sheet="most-wanted" class="red">Wanted</button>
       <button data-sheet="ports" class="amber">Ports</button>

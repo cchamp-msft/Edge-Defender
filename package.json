@@ -13,11 +13,17 @@
     "dev": "concurrently -n bridge,web -c cyan,magenta \"npm run dev -w server\" \"npm run dev -w web\"",
     "build": "npm run build -w web",
     "start": "npm run start -w server",
+    "models": "node tools/compress-models.mjs",
     "demo:up": "docker compose up -d --build",
     "demo:down": "docker compose down",
     "demo:logs": "docker compose logs -f --tail 50"
   },
   "devDependencies": {
-    "concurrently": "^10.1.0"
+    "@gltf-transform/core": "^4.5.1",
+    "@gltf-transform/extensions": "^4.5.1",
+    "@gltf-transform/functions": "^4.5.1",
+    "concurrently": "^10.1.0",
+    "meshoptimizer": "^1.3.0",
+    "sharp": "^0.35.6"
   }
 }

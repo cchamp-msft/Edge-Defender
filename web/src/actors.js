@@ -1,6 +1,6 @@
 // Dynamic actors: hostile scanner-bots (denied packets), couriers (accepted
-// DNAT traffic), the core station, the gate, inner worker drones, and the
-// shared explosion particle pool.
+// DNAT traffic), the gate, inner worker drones, and the shared explosion
+// particle pool. The home at the centre lives in home.js.
 //
 // Every actor tries to load a Meshy-generated GLB from /models/<name>.glb and
 // falls back to a stylized procedural placeholder, so the scene works before
@@ -8,21 +8,30 @@
 
 import * as THREE from 'three';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+import { MeshoptDecoder } from 'three/addons/libs/meshopt_decoder.module.js';
 import { SHIELD_RADIUS } from './shield.js';
 import { ipBearing } from './net.js';
 
+// The served models are simplified and Meshopt-compressed copies of the Meshy
+// originals in assets/models (tools/compress-models.mjs).
 const loader = new GLTFLoader();
+loader.setMeshoptDecoder(MeshoptDecoder);
 const modelCache = new Map();
 
 // yawFix aligns the model's nose with local +Z (the axis lookAt points at the
 // target), applied on an inner group so callers' lookAt never overwrites it.
 // Values were calibrated visually per model (Meshy image-to-3D orients the
 // mesh by the concept image, not by any travel axis).
-async function loadModel(name, targetSize, yawFix = 0) {
+export async function loadModel(name, targetSize, yawFix = 0) {
   if (modelCache.has(name)) return modelCache.get(name);
   const promise = loader.loadAsync(`/models/${name}.glb`).then(g => {
     const obj = g.scene;
-    const box = new THREE.Box3().setFromObject(obj);
+    // A compressed model carries its source mesh's box, so it is sized and
+    // centred exactly as the original was even where simplifying trimmed it.
+    const src = obj.userData.sourceBounds;
+    const box = src
+      ? new THREE.Box3(new THREE.Vector3(...src.min), new THREE.Vector3(...src.max))
+      : new THREE.Box3().setFromObject(obj);
     const size = box.getSize(new THREE.Vector3()).length() || 1;
     obj.scale.setScalar(targetSize / size);
     const center = box.getCenter(new THREE.Vector3()).multiplyScalar(obj.scale.x);
@@ -93,6 +102,53 @@ function bearingToVec(azimuth, elevation, radius) {
   );
 }
 
+// ------------------------------------------------------------------ glow pool
+// A fixed handful of point lights shared by everything in flight. A light per
+// actor changed the scene's light count on every arrival and every kill, and
+// three.js compiles each lit material again for every count it has not seen
+// yet, which froze the picture mid-flood. Here the count never changes: the
+// lights ride whichever actors rank highest and idle at zero intensity.
+// (A fixed pair following the biggest attackers is netsec-defender's idea.)
+const GLOW_FADE = 0.35;             // seconds for a light to come up on a new owner
+class GlowPool {
+  constructor(scene, count, distance) {
+    this.slots = [];
+    for (let i = 0; i < count; i++) {
+      const light = new THREE.PointLight(0xffffff, 0, distance);
+      scene.add(light);
+      this.slots.push({ light, owner: null, level: 0 });
+    }
+    this.top = [];
+  }
+  // actors: [{ mesh, glowRank, glowColor, glow }], higher glowRank first in line.
+  update(actors, dt) {
+    const { slots, top } = this;
+    top.length = 0;
+    for (const a of actors) {
+      let i = top.length;
+      while (i > 0 && top[i - 1].glowRank < a.glowRank) i--;
+      if (i >= slots.length) continue;
+      top.splice(i, 0, a);
+      if (top.length > slots.length) top.pop();
+    }
+    // A light stays with its owner for as long as the owner ranks; freed
+    // lights go to the newcomers and fade in, so nothing pops.
+    for (const s of slots) if (s.owner && !top.includes(s.owner)) s.owner = null;
+    for (const a of top) {
+      if (slots.some(s => s.owner === a)) continue;
+      const s = slots.find(s => !s.owner);
+      s.owner = a; s.level = 0;
+      s.light.color.set(a.glowColor);
+    }
+    for (const s of slots) {
+      if (!s.owner) { s.light.intensity = 0; continue; }
+      s.level = Math.min(1, s.level + dt / GLOW_FADE);
+      s.light.position.copy(s.owner.mesh.position);
+      s.light.intensity = s.owner.glow * s.level;
+    }
+  }
+}
+
 // ------------------------------------------------------------- explosion pool
 class Bursts {
   constructor(scene, max = 2600) {
@@ -122,6 +178,14 @@ class Bursts {
       this.col.set([c.r, c.g, c.b], i * 3);
       this.life[i] = 0.7 + Math.random() * 0.6;
     }
+  }
+  // One particle with a chosen velocity (meteor embers).
+  emit(at, vel, color, life = 0.6) {
+    const i = this.head = (this.head + 1) % this.max;
+    this.pos.set([at.x, at.y, at.z], i * 3);
+    this.vel.set([vel.x, vel.y, vel.z], i * 3);
+    this.col.set([color.r, color.g, color.b], i * 3);
+    this.life[i] = life;
   }
   update(dt) {
     for (let i = 0; i < this.max; i++) {
@@ -167,12 +231,132 @@ function placeholderCourier() {
   return g;
 }
 
+// ------------------------------------------------------------ invader skins
+// Optional costumes for the hostiles (themes.js INVADERS). Same events, same
+// flight, same death on the shield — only the body differs. Both are
+// procedural and far lighter than the ship models.
+// Lumpy rock: an icosphere pushed in and out by value noise. Adapted from
+// netsec-defender's meteors (MIT, (c) 2026 the netsec-defender contributors),
+// as is the trail of embers the rocks shed in flight.
+function rockGeometry(seed) {
+  const g = new THREE.IcosahedronGeometry(1, 3);
+  const p = g.attributes.position;
+  const v = new THREE.Vector3();
+  const h = (x, y, z) => { const n = Math.sin(x * 12.9898 + y * 78.233 + z * 37.719 + seed * 4.7) * 43758.5453; return n - Math.floor(n); };
+  const l = (a, b, t) => a + (b - a) * t;
+  const n3 = (x, y, z) => {
+    const xi = Math.floor(x), yi = Math.floor(y), zi = Math.floor(z);
+    const xf = x - xi, yf = y - yi, zf = z - zi;
+    const u = xf * xf * (3 - 2 * xf), w = yf * yf * (3 - 2 * yf), q = zf * zf * (3 - 2 * zf);
+    return l(l(l(h(xi, yi, zi), h(xi + 1, yi, zi), u), l(h(xi, yi + 1, zi), h(xi + 1, yi + 1, zi), u), w),
+      l(l(h(xi, yi, zi + 1), h(xi + 1, yi, zi + 1), u), l(h(xi, yi + 1, zi + 1), h(xi + 1, yi + 1, zi + 1), u), w), q);
+  };
+  const stretch = new THREE.Vector3(1 + (seed % 3) * 0.12, 0.85 + (seed % 2) * 0.1, 1);
+  for (let i = 0; i < p.count; i++) {
+    v.fromBufferAttribute(p, i);
+    const d = 0.72 + 0.42 * n3(v.x * 1.6 + 3, v.y * 1.6, v.z * 1.6) + 0.12 * n3(v.x * 5, v.y * 5 + 7, v.z * 5);
+    v.multiplyScalar(d).multiply(stretch);
+    p.setXYZ(i, v.x, v.y, v.z);
+  }
+  g.computeVertexNormals();
+  return g;
+}
+const ROCK_GEOS = [];
+function rockGeo() {
+  if (!ROCK_GEOS.length) for (let k = 0; k < 6; k++) ROCK_GEOS.push(rockGeometry(k));
+  return ROCK_GEOS[Math.floor(Math.random() * ROCK_GEOS.length)];
+}
+const rockMat = new THREE.MeshStandardMaterial({ color: 0x6e5d52, roughness: 0.9, metalness: 0.05, emissive: 0xff4a12, emissiveIntensity: 0.07, flatShading: true });
+
+function skinRock(heavy) {
+  const g = new THREE.Group();
+  const rock = new THREE.Mesh(rockGeo(), rockMat);
+  const s = heavy ? 2.3 : 1.0;
+  rock.scale.setScalar(s * (0.85 + Math.random() * 0.3));
+  // Glow sits behind the rock (local +Z faces the shield), so the rock keeps its outline.
+  const heat = new THREE.Sprite(new THREE.SpriteMaterial({ map: glowTexture(), color: 0xff7a2a, transparent: true, opacity: 0.5, blending: THREE.AdditiveBlending, depthWrite: false }));
+  heat.scale.setScalar(s * 2.4);
+  heat.position.z = -s * 0.9;
+  g.add(rock, heat);
+  g.userData.tumble = rock;
+  g.userData.embers = heavy ? 46 : 20;      // shed per second
+  return g;
+}
+
+// Banded, cratered grey map; each moon tints it with its own colour.
+let moonTex = null;
+function moonTexture() {
+  if (moonTex) return moonTex;
+  const c = document.createElement('canvas');
+  c.width = 256; c.height = 128;
+  const g = c.getContext('2d');
+  g.fillStyle = '#9a9a9a'; g.fillRect(0, 0, 256, 128);
+  for (let y = 0; y < 128; y += 2) {
+    const v = 135 + Math.round(Math.sin(y * 0.21) * 28 + Math.sin(y * 0.057 + 2) * 36 + Math.random() * 14);
+    g.fillStyle = `rgb(${v},${v},${v})`; g.fillRect(0, y, 256, 2);
+  }
+  for (let k = 0; k < 46; k++) {
+    const x = Math.random() * 256, y = 14 + Math.random() * 100, r = 2 + Math.random() * 7;
+    g.fillStyle = 'rgba(40,40,40,0.5)'; g.beginPath(); g.arc(x, y, r, 0, 7); g.fill();
+    g.fillStyle = 'rgba(215,215,215,0.4)'; g.beginPath(); g.arc(x + r * 0.25, y + r * 0.25, r * 0.7, 0, 7); g.fill();
+  }
+  moonTex = new THREE.CanvasTexture(c);
+  moonTex.colorSpace = THREE.SRGBColorSpace;
+  moonTex.wrapS = THREE.RepeatWrapping;
+  return moonTex;
+}
+const moonGeo = new THREE.SphereGeometry(1, 28, 20);
+const moonRingGeo = new THREE.RingGeometry(1.45, 2.2, 48);
+const moonMats = new Map();       // hue bucket -> material
+function moonMat(src) {
+  let h = 0;
+  for (const ch of String(src)) h = (h * 31 + ch.charCodeAt(0)) >>> 0;
+  const bucket = h % 16;          // one stable colour per source address
+  if (!moonMats.has(bucket)) {
+    const color = new THREE.Color().setHSL(bucket / 16, 0.5, 0.56);
+    moonMats.set(bucket, new THREE.MeshStandardMaterial({ map: moonTexture(), color, roughness: 0.85, metalness: 0.05, emissive: 0xff1e30, emissiveIntensity: 0.16 }));
+  }
+  return moonMats.get(bucket);
+}
+const moonRingMat = new THREE.MeshBasicMaterial({ color: 0xff6a4a, transparent: true, opacity: 0.4, side: THREE.DoubleSide, blending: THREE.AdditiveBlending, depthWrite: false });
+
+function skinMoon(heavy, src) {
+  const g = new THREE.Group();
+  const tilt = new THREE.Group();
+  tilt.rotation.set(0.5 + Math.random() * 0.6, 0, Math.random() * 0.8 - 0.4);
+  const body = new THREE.Mesh(moonGeo, moonMat(src));
+  tilt.add(body);
+  if (heavy) {                    // repeat offenders arrive as ringed giants
+    const ring = new THREE.Mesh(moonRingGeo, moonRingMat);
+    ring.rotation.x = Math.PI / 2;
+    tilt.add(ring);
+  }
+  tilt.scale.setScalar(heavy ? 2.2 : 0.95);
+  g.add(tilt);
+  g.userData.spin = body;
+  return g;
+}
+
+const EMBER = new THREE.Color(0xff7a2a), EMBER_HOT = new THREE.Color(0xffd9a8);
+const ember = new THREE.Vector3(), emberVel = new THREE.Vector3();
+
+const SKIN_FX = {
+  bots: { trail: 0xff2438, trailHeavy: 0xff6633, glow: 0xff2233, burst: 0xff3348, burstHeavy: 0xff7040 },
+  rocks: { trail: 0xff7a2a, trailHeavy: 0xffa040, glow: 0xff6a20, burst: 0xff8a3a, burstHeavy: 0xffb050 },
+  moons: { trail: 0xff3a52, trailHeavy: 0xff6a4a, glow: 0xff2a40, burst: 0xff4a5c, burstHeavy: 0xff8050 },
+};
+
 // ------------------------------------------------------------------- hostiles
 export class Hostiles {
   constructor(scene, shield, bursts, onKill) {
     this.scene = scene; this.shield = shield; this.bursts = bursts; this.onKill = onKill;
     this.active = [];
     this.offenders = new Map(); // src ip -> hit count this session
+    this.skin = 'bots';          // themes.js INVADERS; applies to new arrivals
+    // Engine glow. It reddens a ship's own claws and hull as well as what it
+    // passes, so a ship without a light looks darker: four cover the usual
+    // handful in flight, and only a flood leaves the stragglers unlit.
+    this.glows = new GlowPool(scene, 4, 10);
     this.model = null; this.heavyModel = null;
     loadModel('attacker', 3.6, 0).then(m => { this.model = m; });
     loadModel('attacker-heavy', 6.5, 1.4).then(m => { this.heavyModel = m; });
@@ -192,24 +376,27 @@ export class Hostiles {
     const proto = ev.proto ?? 'TCP';
     const speed = proto === 'ICMP' ? 9 : proto === 'UDP' ? 13 : 17;
 
+    const skin = SKIN_FX[this.skin] ? this.skin : 'bots';
+    const fx = SKIN_FX[skin];
     let mesh;
-    const source = heavy ? this.heavyModel : this.model;
-    if (source) mesh = source.clone(true);
-    else mesh = placeholderHostile(heavy ? 2 : 1);
-    if (proto === 'ICMP') mesh.traverse(o => { if (o.material) { o.material = o.material.clone(); o.material.transparent = true; o.material.opacity = 0.55; } });
+    if (skin === 'rocks') mesh = skinRock(heavy);
+    else if (skin === 'moons') mesh = skinMoon(heavy, src);
+    else {
+      const source = heavy ? this.heavyModel : this.model;
+      if (source) mesh = source.clone(true);
+      else mesh = placeholderHostile(heavy ? 2 : 1);
+    }
+    if (proto === 'ICMP') mesh.traverse(o => { if (o.isMesh) { o.material = o.material.clone(); o.material.transparent = true; o.material.opacity = 0.55; } });
     mesh.position.copy(start);
     this.scene.add(mesh);
 
-    // Small red engine glow sprite.
-    const glow = new THREE.PointLight(0xff2233, heavy ? 3 : 1.2, 10);
-    mesh.add(glow);
-
     this.active.push({
-      mesh, ev, speed: speed * (heavy ? 0.6 : 1), heavy,
+      mesh, ev, speed: speed * (heavy ? 0.6 : 1), heavy, fx,
+      glowColor: fx.glow, glow: heavy ? 3 : 1.2, glowRank: 0,
       wobPh: Math.random() * Math.PI * 2,
       wobAmp: proto === 'UDP' ? 2.2 : 0.7,
       spin: (Math.random() - 0.5) * 2,
-      trail: new Trail(this.scene, heavy ? 0xff6633 : 0xff2438),
+      trail: new Trail(this.scene, heavy ? fx.trailHeavy : fx.trail),
     });
   }
 
@@ -229,17 +416,35 @@ export class Hostiles {
       // Gentle banking oscillation (lookAt resets orientation every frame, so
       // this is an absolute roll angle, not an increment).
       a.mesh.rotateZ(Math.sin(t * 0.8 + a.wobPh) * 0.3 * a.spin);
+      // Costumes: rocks tumble end over end, moons turn on their own axis.
+      const ud = a.mesh.userData;
+      if (ud.tumble) { ud.tumble.rotation.x += dt * (0.9 + a.spin); ud.tumble.rotation.y += dt * 0.7; }
+      if (ud.embers) {
+        a.emitAcc = (a.emitAcc ?? 0) + dt * ud.embers;
+        const j = a.heavy ? 1.3 : 0.6;
+        while (a.emitAcc >= 1) {
+          a.emitAcc -= 1;
+          ember.set(p.x + (Math.random() - 0.5) * j, p.y + (Math.random() - 0.5) * j, p.z + (Math.random() - 0.5) * j);
+          // Left behind: it drifts outward relative to the rock, some of it white-hot.
+          emberVel.copy(dir).multiplyScalar(a.speed * 0.25).add(side.set((Math.random() - 0.5) * 3, (Math.random() - 0.5) * 3, (Math.random() - 0.5) * 3));
+          this.bursts.emit(ember, emberVel, Math.random() < 0.35 ? EMBER_HOT : EMBER, 0.35 + Math.random() * 0.5);
+        }
+      }
+      if (ud.spin) ud.spin.rotation.y += dt * 0.5;
       a.trail.push(p);
+      // Repeat offenders first, then whoever is closest to the shield.
+      a.glowRank = (a.heavy ? 1000 : 0) - dist;
 
       if (dist <= SHIELD_RADIUS + 0.6) {
         this.shield.addImpact(dir, now, 0);
-        this.bursts.spawn(p, a.heavy ? 0xff7040 : 0xff3348, a.heavy ? 110 : 45, a.heavy ? 12 : 8);
+        this.bursts.spawn(p, a.heavy ? a.fx.burstHeavy : a.fx.burst, a.heavy ? 110 : 45, a.heavy ? 12 : 8);
         this.scene.remove(a.mesh);
         a.trail.dispose(this.scene);
         this.active.splice(i, 1);
-        this.onKill(a.ev, a.heavy);
+        this.onKill(a.ev, a.heavy, dir.clone());
       }
     }
+    this.glows.update(this.active, dt);
   }
 }
 
@@ -250,6 +455,8 @@ export class Couriers {
     this.active = [];
     this.gateAz = Math.PI * 0.22;              // fixed gate bearing
     this.gatePos = bearingToVec(this.gateAz, 0.06, SHIELD_RADIUS + 5.5);
+    this.arriveR = 3.2;                        // where a courier docks; the home sets it
+    this.glows = new GlowPool(scene, 2, 8);
     this.model = null;
     loadModel('courier', 1.8, 1.05).then(m => { this.model = m; });
     this.gateGroup = gateGroup;
@@ -265,10 +472,8 @@ export class Couriers {
     const mesh = this.model ? this.model.clone(true) : placeholderCourier();
     mesh.position.copy(start);
     this.scene.add(mesh);
-    const glow = new THREE.PointLight(0x2de0d0, 1.4, 8);
-    mesh.add(glow);
     // Path: start -> gate -> core, as a quadratic-ish two-phase move.
-    this.active.push({ mesh, ev, phase: 0, t: 0, trail: new Trail(this.scene, 0x1fd8c8) });
+    this.active.push({ mesh, ev, phase: 0, t: 0, trail: new Trail(this.scene, 0x1fd8c8), glowColor: 0x2de0d0, glow: 1.4, glowRank: 0 });
   }
 
   update(t, dt, now) {
@@ -282,62 +487,24 @@ export class Couriers {
       p.addScaledVector(d.normalize(), Math.min(dist, speed * dt));
       c.mesh.lookAt(target);
       c.trail.push(p);
+      // Those already through the gate first, then the nearest to it.
+      c.glowRank = c.phase * 1000 - dist;
       if (c.phase === 0 && dist < 1.2) {
         c.phase = 1;
         this.shield.addImpact(p.clone().normalize(), now, 1);   // golden admission ripple
       }
-      if (c.phase === 1 && p.length() < 3.2) {
+      if (c.phase === 1 && p.length() < this.arriveR) {
         this.bursts.spawn(p, 0x2de0d0, 30, 5);
         this.scene.remove(c.mesh);
         c.trail.dispose(this.scene);
         this.active.splice(i, 1);
       }
     }
+    this.glows.update(this.active, dt);
   }
 }
 
-// ----------------------------------------------------------------- core + gate
-export async function buildCore(scene) {
-  const group = new THREE.Group();
-  scene.add(group);
-
-  group.add(new THREE.PointLight(0x2de0d0, 14, 60));
-
-  let orb = null;
-  let station = await loadModel('core', 16);
-  if (station) {
-    // The Meshy station includes its own energy orb — no procedural one needed.
-    group.add(station);
-  } else {
-    orb = new THREE.Mesh(
-      new THREE.SphereGeometry(3.4, 48, 48),
-      new THREE.MeshStandardMaterial({ color: 0x0b3a3d, emissive: 0x18d8cc, emissiveIntensity: 0.9, roughness: 0.25, metalness: 0.2 }),
-    );
-    group.add(orb);
-    // Placeholder armature: two tilted rings.
-    const ringMat = new THREE.MeshStandardMaterial({ color: 0x232a33, roughness: 0.4, metalness: 0.9, emissive: 0x0c4a50, emissiveIntensity: 0.6 });
-    const r1 = new THREE.Mesh(new THREE.TorusGeometry(5.4, 0.35, 12, 64), ringMat);
-    const r2 = new THREE.Mesh(new THREE.TorusGeometry(6.6, 0.25, 12, 64), ringMat);
-    r1.rotation.x = Math.PI / 2.4;
-    r2.rotation.x = -Math.PI / 3; r2.rotation.y = Math.PI / 4;
-    station = new THREE.Group();
-    station.add(r1, r2);
-    group.add(station);
-  }
-
-  return {
-    group,
-    update(t) {
-      if (orb) {
-        orb.material.emissiveIntensity = 1.3 + Math.sin(t * 1.7) * 0.35;
-        orb.scale.setScalar(1 + Math.sin(t * 1.7) * 0.02);
-      }
-      station.rotation.y = t * 0.1;
-      group.position.y = Math.sin(t * 0.6) * 0.4;
-    },
-  };
-}
-
+// ----------------------------------------------------------------------- gate
 export async function buildGate(scene) {
   const group = new THREE.Group();
   scene.add(group);

@@ -84,13 +84,13 @@
     .r-links a { color: var(--amber); text-decoration: none; letter-spacing: 1px; }
     .r-links a:hover { text-decoration: underline; }
     .r-dim { color: var(--dim); font-size: 11px; margin-top: 6px; }
-    .strike-btns { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 8px; }
-    .strike-btn { pointer-events: auto; font-family: 'Rajdhani', system-ui, sans-serif; font-size: 11px; font-weight: 600; letter-spacing: 1.5px; color: var(--teal); background: rgba(53,224,210,.08); border: 1px solid var(--line); border-radius: 3px; padding: 4px 10px; cursor: pointer; }
-    .strike-btn:hover:not(:disabled) { background: rgba(53,224,210,.2); text-shadow: 0 0 8px var(--teal); }
-    .strike-btn:disabled { opacity: .4; cursor: default; }
-    .strike-log { font-family: ui-monospace, 'SF Mono', Menlo, monospace; font-size: 10.5px; line-height: 1.55; color: var(--text); background: rgba(0,0,0,.35); border: 1px solid rgba(53,224,210,.12); border-radius: 3px; padding: 6px 8px; margin-top: 8px; max-height: 170px; overflow-y: auto; white-space: pre-wrap; word-break: break-word; user-select: text; }
-    /* Soft guard: TTL says the source is impossibly far — dim (don't disable) the strikes. */
-    .strike-btns.spoofed .strike-btn { opacity: .45; border-style: dashed; }
+    .probe-btns { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 8px; align-items: center; }
+    .probe-btn { pointer-events: auto; font-family: 'Rajdhani', system-ui, sans-serif; font-size: 11px; font-weight: 600; letter-spacing: 1.5px; color: var(--teal); background: rgba(53,224,210,.08); border: 1px solid var(--line); border-radius: 3px; padding: 4px 10px; cursor: pointer; }
+    .probe-btn:hover:not(:disabled) { background: rgba(53,224,210,.2); text-shadow: 0 0 8px var(--teal); }
+    .probe-btn:disabled { opacity: .4; cursor: default; }
+    .probe-port { pointer-events: auto; font-family: 'Orbitron', monospace; font-size: 10px; color: var(--teal); background: rgba(0,0,0,.3); border: 1px solid var(--line); border-radius: 3px; padding: 4px 6px; text-align: center; }
+    .probe-port::placeholder { color: var(--dim); }
+    .probe-log { font-family: ui-monospace, 'SF Mono', Menlo, monospace; font-size: 10.5px; line-height: 1.55; color: var(--text); background: rgba(0,0,0,.35); border: 1px solid rgba(53,224,210,.12); border-radius: 3px; padding: 6px 8px; margin-top: 8px; max-height: 170px; overflow-y: auto; white-space: pre-wrap; word-break: break-word; user-select: text; }
     .r-warn-note { margin-top: 8px; font-size: 11px; color: var(--amber); }
     .bar-row { display: grid; grid-template-columns: 108px 1fr 40px; gap: 8px; align-items: center; font-size: 12px; margin-top: 4px; }
     .bar-row .key { font-family: 'Orbitron', monospace; font-size: 10px; color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -101,8 +101,13 @@
     #ticker { left: 16px; bottom: 16px; width: 480px; max-width: 44vw; font-size: 12px; }
     #ticker .row { display: flex; gap: 10px; padding: 1px 0; opacity: .9; }
     #ticker .t { color: var(--dim); flex: none; font-size: 11px; }
-    #ticker .attack { color: var(--red); } #ticker .accept { color: var(--teal); } #ticker .cef { color: var(--amber); } #ticker .lan { color: #7ea6ff; } #ticker .strike { color: var(--teal); text-shadow: 0 0 8px rgba(53,224,210,.5); }
+    #ticker .attack { color: var(--red); } #ticker .accept { color: var(--teal); } #ticker .cef { color: var(--amber); } #ticker .lan { color: #7ea6ff; } #ticker .probe { color: var(--teal); text-shadow: 0 0 8px rgba(53,224,210,.5); }
     #hint { right: 16px; bottom: 16px; font-size: 11px; color: var(--dim); letter-spacing: 1px; }
+    .lookup { display: flex; gap: 6px; margin-top: 10px; }
+    .lookup input { flex: 1; min-width: 0; pointer-events: auto; font-family: 'Orbitron', monospace; font-size: 10px; color: var(--text); background: rgba(0,0,0,.3); border: 1px solid var(--line); border-radius: 3px; padding: 5px 8px; }
+    .lookup input::placeholder { color: var(--dim); }
+    .lookup button { pointer-events: auto; font-family: 'Rajdhani', system-ui, sans-serif; font-size: 11px; font-weight: 600; letter-spacing: 1.5px; color: var(--teal); background: rgba(53,224,210,.08); border: 1px solid var(--line); border-radius: 3px; padding: 4px 10px; cursor: pointer; }
+    .lookup button:hover { background: rgba(53,224,210,.2); text-shadow: 0 0 8px var(--teal); }
     .flash { animation: flash .4s ease-out; }
     #sound { pointer-events: auto; right: 16px; bottom: 44px; cursor: pointer; color: var(--dim); background: var(--panel); }
     #sound b { font-weight: inherit; }
@@ -185,6 +190,10 @@
         <div class="stat-label">Scanner IPs</div><div class="stat-value red" id="s-ips">—</div>
         <div class="stat-label">Admitted (DNAT)</div><div class="stat-value teal" id="s-dnat">—</div>
         <div class="stat-label">Syslog volume</div><div class="stat-value amber" id="s-vol">—</div>
+      </div>
+      <div class="lookup">
+        <input id="lookup-q" placeholder="recon an IP or hostname…" spellcheck="false" />
+        <button id="lookup-go">LOOKUP</button>
       </div>
     </div>
     <div class="panel" id="kills">

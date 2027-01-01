@@ -17,18 +17,17 @@
 
 import { createServer } from 'node:http';
 import { spawn, execFile } from 'node:child_process';
-import { readFileSync, existsSync, statSync, rmSync, writeFileSync } from 'node:fs';
-import { homedir, tmpdir } from 'node:os';
-import dgram from 'node:dgram';
-import net from 'node:net';
+import { readFileSync, existsSync, statSync } from 'node:fs';
+import { homedir } from 'node:os';
 import { join, extname, normalize } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
-import { reverse } from 'node:dns/promises';
+import { reverse, lookup } from 'node:dns/promises';
 import { WebSocket, WebSocketServer } from 'ws';
 import { parseLine } from './parse.mjs';
 import { createStore } from './memstore.mjs';
 import { startSyslog } from './syslog.mjs';
+import { PROBES, probeCatalog, runProbe, validTarget } from './probes.mjs';
 
 const execFileP = promisify(execFile);
 
@@ -231,9 +230,12 @@ async function refreshStatsLoki() {
 
 // ------------------------------------------------------------------- recon
 // GET /api/recon?ip=x — aggregate GeoIP + RDAP (modern whois) + reverse DNS +
-// SerpAPI Google results + ingress-nginx L7 hits for one IP. Everything is
+// SerpAPI Google results + ingress-nginx L7 hits for one IP. Accepts an IPv4
+// literal or a hostname (resolved here, so in-cluster service names work —
+// a manual lookup on the laptop's browser could never resolve them). All
 // best-effort (allSettled) and cached, since SerpAPI has a quota and RDAP
-// registries rate-limit.
+// registries rate-limit; for private/internal addresses they simply say
+// nothing, and the panel degrades to rDNS + TTL + the probe section.
 
 const reconCache = new Map();               // ip -> { at, data }
 const RECON_TTL = 10 * 60 * 1000;
@@ -341,8 +343,9 @@ function withSerp(data) {
   return { ...data, serp: null, serpPending: true };
 }
 
-async function recon(ip) {
-  const hit = reconCache.get(ip);
+async function recon(ip, host) {
+  const key = host ?? ip;          // two names for one IP stay distinct in the cache
+  const hit = reconCache.get(key);
   if (hit && Date.now() - hit.at < RECON_TTL) return withSerp(hit.data);
 
   const [rdns, geo, rdap, ingress] = await Promise.allSettled([
@@ -357,6 +360,7 @@ async function recon(ip) {
 
   const data = {
     ip,
+    host: host ?? null,
     at: Date.now(),
     rdns: rdns.status === 'fulfilled' ? rdns.value : [],
     geo: geo.status === 'fulfilled' && geo.value.status === 'success' ? geo.value : null,
@@ -376,7 +380,7 @@ async function recon(ip) {
       google: `https://www.google.com/search?q=${encodeURIComponent(`"${ip}"`)}`,
     },
   };
-  reconCache.set(ip, { at: Date.now(), data });
+  reconCache.set(key, { at: Date.now(), data });
   return withSerp(data);
 }
 
@@ -390,374 +394,44 @@ function ttlHint(ip) {
     seen: s.length, median: med, base, hops,
     // >20 hops of remaining TTL from a scanner at our edge is implausible —
     // almost always a spoofed source or a DC relay bouncing the traffic.
-    // Soft guard: the HUD dims the strike buttons, the server still allows it.
+    // Badge-only: the HUD shows '⚠ far' so a manual lookup knows what it
+    // is looking at.
     distant: hops > 20,
     hint: base === 64 ? 'Linux/Unix-ish' : base === 128 ? 'Windows-ish' : 'Apple/network gear',
   };
 }
 
-// ------------------------------------------------------------------ strikes
-// POST /api/strike {ip, kind, port?, duration?} — hit a scanner back.
-//   nmap — ports + service versions, with -O OS detection when passwordless
-//          sudo is available; console lines stream as 'progress' frames and
-//          the -oG (grepable) file plus OS lines are parsed for the
-//          structured 'done' summary (nmap 7.92 predates -oJ).
-//   icmp — `ping -f` for `duration` seconds (works unprivileged here; SIGINT
-//          gets the clean stats summary).
-//   udp  — pure-Node dgram flood at the port they were probing, rate-capped;
-//          ICMP port-unreachables come back as empty dgram messages, so we
-//          can report whether the port is closed vs. silent.
-//   knock — TCP-connects to the port they were probing (open / refused /
-//          filtered), a few attempts; also the canary for spoofed sources.
-//   trace — traceroute (fallback tracepath) walk to them, hops streamed live.
-//   report — GreyNoise community (tokenless) + AbuseIPDB check (token in
-//            ~/.secrets/abuseipdb-token, optional).
-//   deny  — self-expiring nftables drop on this host (see NFT_SETUP note).
-// Every strike broadcasts {type:'strike', ip, kind, status} frames over the
-// existing WS bus; the HUD streams them into the recon panel.
+// ------------------------------------------------------------------- probes
+// CVE probes (see probes.mjs for the catalogue). The bridge runs them from
+// its own worker process with plain fetch — the scene's targets are internal
+// services and the bridge is the only process that can reach them.
+//   GET  /api/probes          → catalogue (id, cve, ports, blurb…)
+//   POST /api/probe {target, probe, port?} → run one, frames streamed as
+//        {type:'probe', target, id, status:'start|progress|done|error', data}
+// over the existing WS bus. Inert payloads, one attempt, ≤5s per request,
+// one probe in flight per target, 10s per-target cooldown, ≤3 running at once.
 
-const strikes = new Map();              // ip -> { kind, active, cooldownUntil }
-let sudoOk = null;
-async function sudoUsable() {
-  if (sudoOk === null) {
-    try { await execFileP('sudo', ['-n', 'true']); sudoOk = true; }
-    catch { sudoOk = false; log('[strike] no passwordless sudo — nmap runs without -O'); }
-  }
-  return sudoOk;
+const probeState = new Map();           // target -> { id, active, cooldownUntil }
+
+function probeFrame(target, id, status, data = {}) {
+  broadcast({ type: 'probe', target, id, status, data });
 }
 
-function validPublicIp(ip) {
-  if (!/^\d{1,3}(\.\d{1,3}){3}$/.test(ip)) return 'bad ip';
-  const o = ip.split('.').map(Number);
-  if (o.some(n => n > 255)) return 'bad ip';
-  const [a, b] = o;
-  if (a === 0 || a === 10 || a === 127 || a === 255) return 'private/loopback ip';
-  if (a === 172 && b >= 16 && b <= 31) return 'private/loopback ip';
-  if (a === 192 && b === 168) return 'private/loopback ip';
-  if (a === 169 && b === 254) return 'link-local ip';
-  if (a >= 224) return 'multicast/reserved ip';
-  return null;
+function probeFinish(target) {
+  const s = probeState.get(target);
+  if (s) { s.active = false; s.id = undefined; s.cooldownUntil = Date.now() + 10_000; }
 }
 
-function strikeFrame(ip, kind, status, data = {}) {
-  broadcast({ type: 'strike', ip, kind, status, data });
-}
-
-function strikeFinish(ip) {
-  const s = strikes.get(ip);
-  if (s) { s.active = false; s.kind = undefined; s.cooldownUntil = Date.now() + 15_000; }
-}
-
-// grepable (nmap 7.92 has no -oJ): Ports: 53/open/tcp//domain//Unbound/, ...
-function parseGrepablePorts(g) {
-  const m = /Ports:\s*(.+?)\t/.exec(g);
-  if (!m || m[1] === 'None') return [];
-  return m[1].split(', ').map(spec => {
-    const p = spec.split('/');
-    return { p: p[0], state: p[1], proto: p[2], svc: p[4] ?? '', ver: p[6] ?? '' };
-  });
-}
-
-// nmap strike variants — deeper scans get a longer wall cap, since 1000
-// ports + version probing (and the slow vuln scripts) outgrow 90s.
-const NMAP_VARIANTS = {
-  quick: { ports: 100, cap: 90 },
-  deep: { ports: 1000, cap: 180 },
-  vuln: { ports: 100, cap: 240, script: 'vuln' },
-};
-
-function strikeNmap(ip, variant = 'quick') {
-  const v = NMAP_VARIANTS[variant] ?? NMAP_VARIANTS.quick;
-  const out = join(tmpdir(), `ed-nmap-${process.pid}-${Date.now()}.g`);
-  let finished = false;
-  let escalated = false;
-  const end = (frame) => {
-    if (finished) return;
-    finished = true;
-    // Plain unlink covers the bridge-owned file; a sudo scan left a root-owned
-    // one (root *creates* it — see below — because this host refuses root
-    // writes into bridge-owned files), and only sudo can unlink root-owned
-    // files from a sticky /tmp.
-    try { rmSync(out, { force: true }); }
-    catch { if (escalated) execFile('sudo', ['-n', 'rm', '-f', out], () => {}); }
-    strikeFinish(ip);
-    strikeFrame(ip, 'nmap', frame.status, { variant, ...frame.data });
-  };
-  (async () => {
-    const os = await sudoUsable();
-    escalated = os;
-    const args = ['-Pn', '-sV', ...(os ? ['-O'] : []), '--top-ports', String(v.ports), ...(v.script ? [`--script=${v.script}`] : []), '-oG', out, ip];
-    // Only pre-create when we stay unprivileged. Under sudo, nmap runs as root
-    // and this host blocks root from writing a bridge-owned file, so let root
-    // create the -oG file itself (it can own and read it); end() then sudo-rms
-    // it. Pre-creating a bridge-owned file for a root writer is exactly what
-    // produced the EACCES, so it must be skipped on the escalated path.
-    if (!os) { try { writeFileSync(out, ''); } catch {} }
-    // GNU timeout owns the cap and signals the whole process group, so a
-    // sudo-escalated nmap can't outlive its sudo parent as an orphan.
-    // --preserve-status makes the wrapper die *with* the child's signal on a
-    // timeout, so Node sees signal=SIGKILL (code stays null) — that, not
-    // code 137, is the timedOut tell.
-    const proc = spawn('timeout', ['-s', 'KILL', '--preserve-status', String(v.cap), ...(os ? ['sudo', '-n'] : []), 'nmap', ...args], { stdio: ['ignore', 'pipe', 'pipe'] });
-    const t0 = Date.now();
-    let consoleOut = '';
-    const pump = stream => stream.on('data', d => {
-      consoleOut += d;
-      for (const line of String(d).split('\n')) {
-        const l = line.trim();
-        if (l) strikeFrame(ip, 'nmap', 'progress', { line: l.slice(0, 160) });
-      }
-    });
-    pump(proc.stdout); pump(proc.stderr);
-    proc.on('error', e => end({ status: 'error', data: { error: e.message } }));
-    proc.on('exit', (code, sig) => {
-      let g = '';
-      try { g = readFileSync(out, 'utf8'); } catch {}
-      const ports = parseGrepablePorts(g);
-      const openPorts = ports.filter(p => p.state === 'open');
-      // OS: exact match wins ("OS details: …" / -oG "OS:" line); otherwise the
-      // top aggressive guess from the console ("Aggressive OS guesses: X (91%)").
-      const exact = /OS details: (.+)$/.exec(consoleOut);
-      const omFile = /^OS:\t(.+)/m.exec(g);
-      const guess = /Aggressive OS guesses: (.+?) \((\d+)%\)/.exec(consoleOut);
-      end({
-        status: 'done',
-        data: {
-          code, ms: Date.now() - t0, escalated: os, timedOut: code === 137 || sig === 'SIGKILL',
-          os: exact || omFile
-            ? { name: (exact ?? omFile)[1].trim(), accuracy: null }
-            : guess ? { name: guess[1].trim(), accuracy: Number(guess[2]), guessed: true } : null,
-          openPorts,
-        },
-      });
-    });
-  })().catch(e => end({ status: 'error', data: { error: e.message } }));
-}
-
-function strikeIcmp(ip, duration) {
-  const proc = spawn('ping', ['-f', '-i', '0.002', '-q', ip], { stdio: ['ignore', 'pipe', 'pipe'] });
-  const t0 = Date.now();
-  let out = '';
-  proc.stdout.on('data', d => { out += String(d); });
-  const prog = setInterval(() => strikeFrame(ip, 'icmp', 'progress', { elapsed: Math.round((Date.now() - t0) / 1000) }), 2000);
-  proc.on('error', e => {
-    clearInterval(prog);               // spawn failure fires 'error', not 'exit' — don't leak the interval
-    strikeFrame(ip, 'icmp', 'error', { error: e.message });
-    strikeFinish(ip);
-  });
-  proc.on('exit', () => {
-    clearInterval(prog);
-    const m = /(\d+) packets transmitted, (\d+) received, ([\d.]+)% packet loss/.exec(out);
-    const secs = (Date.now() - t0) / 1000 || 1;
-    strikeFrame(ip, 'icmp', 'done', m
-      ? { sent: Number(m[1]), recv: Number(m[2]), lossPct: Number(m[3]), pps: Math.round(m[1] / secs) }
-      : { sent: null, recv: null, lossPct: null, pps: null, note: 'no stats from ping' });
-    strikeFinish(ip);
-  });
-  // SIGINT (not SIGTERM) is the signal iputils handles with a clean summary.
-  setTimeout(() => proc.kill('SIGINT'), duration * 1000);
-}
-
-function strikeUdp(ip, port, duration) {
-  const sock = dgram.createSocket('udp4');
-  const payload = Buffer.alloc(320);
-  payload.write('EDGE-DEFENDER-COUNTERSTRIKE', 0, 'latin1');
-  const rate = 500;                              // pps cap — a slap, not a meltdown
-  let sent = 0, unreach = 0;
-  const t0 = Date.now();
-  // ICMP port-unreachable => empty dgram; a real UDP reply means the port answers.
-  sock.on('message', msg => { if (msg.length === 0) unreach++; });
-  sock.bind(0);
-  const tick = setInterval(() => {
-    try { sock.send(payload, port, ip); sent++; } catch {}
-  }, Math.max(1, Math.round(1000 / rate)));
-  const prog = setInterval(() => strikeFrame(ip, 'udp', 'progress', {
-    sent, unreach, pps: Math.round(sent / ((Date.now() - t0) / 1000 || 1)),
-  }), 2000);
-  setTimeout(() => {
-    clearInterval(tick); clearInterval(prog);
-    try { sock.close(); } catch {}
-    const secs = (Date.now() - t0) / 1000 || 1;
-    strikeFrame(ip, 'udp', 'done', {
-      sent, unreach, port, pps: Math.round(sent / secs),
-      note: unreach > 0 ? `their :${port} is closed (ICMP port-unreachables)` : `their :${port} is silent (open, filtered, or swallowing)`,
-    });
-    strikeFinish(ip);
-  }, duration * 1000);
-}
-
-// KNOCK — knock on the door they knocked on: TCP-connect to the port they
-// were probing. open → a real host runs the same service they were hunting;
-// refused → host up but that service is down; all-timeout → filtered, or the
-// address is spoofed (pairs with the TTL 'distant' soft guard).
-function strikeKnock(ip, port, attempts = 5) {
-  const gap = 1200, results = [];
-  let i = 0;
-  const next = () => {
-    i++;
-    const sock = net.connect({ host: ip, port, timeout: 1500 });
-    let settled = false;
-    const finish = (r) => {
-      if (settled) return;
-      settled = true;
-      try { sock.destroy(); } catch {}
-      results.push({ n: i, r });
-      if (i < attempts) { strikeFrame(ip, 'knock', 'progress', { attempt: i, of: attempts, result: r }); setTimeout(next, gap); }
-      else {
-        const open = results.filter(x => x.r === 'open').length;
-        strikeFrame(ip, 'knock', 'done', {
-          port, attempts, open,
-          note: open
-            ? `their :${port} answers — real host, same service they were hunting`
-            : results.every(x => x.r === 'refused')
-              ? `host is up but :${port} is closed (RST on every knock)`
-              : `silent — filtered, or the address is spoofed`,
-        });
-        strikeFinish(ip);
-      }
-    };
-    sock.on('connect', () => finish('open'));
-    sock.on('timeout', () => finish('timeout'));
-    sock.on('error', e => finish(e.code === 'ECONNREFUSED' ? 'refused' : 'timeout'));
-  };
-  next();
-}
-
-// TRACE — walk the route to them with traceroute (fallback: tracepath, which
-// hangs on at least this host). Hops stream as they confirm; duplicate-hop
-// re-probes are deduped, first RTT per hop wins.
-function strikeTrace(ip) {
-  const t0 = Date.now();
-  const hops = new Map();
-  let finished = false;
-  const finish = (status, data) => {
-    if (finished) return;
-    finished = true;
-    strikeFrame(ip, 'trace', status, data);
-    strikeFinish(ip);
-  };
-  const run = tool => {
-    const args = tool === 'traceroute' ? ['traceroute', '-n', '-w', '1', ip] : ['tracepath', '-n', ip];
-    const proc = spawn('timeout', ['-s', 'KILL', '--preserve-status', '45', ...args], { stdio: ['ignore', 'pipe', 'pipe'] });
-    for (const s of [proc.stdout, proc.stderr]) s.on('data', d => {
-      for (const line of String(d).split('\n')) {
-        // traceroute: " 6  addr1  7.4 ms  addr2  6.5 ms  6.5 ms" (the target
-        // can ride along on the last hop's line) · tracepath: " 2:  addr  1.234 ms (…)".
-        // " 1?: [LOCALHOST]" lines carry a '?' and never match.
-        const h = /^\s*(\d+):?\s+(.*)$/.exec(line);
-        if (!h) continue;
-        const hopN = Number(h[1]);
-        for (const p of h[2].matchAll(/([^\s(]+)\s+([0-9.]+) ms/g)) {
-          const isTarget = p[1] === ip;
-          if (hops.has(hopN) && !isTarget) continue;   // first responder wins, target overrides
-          const hop = { hop: hopN, addr: p[1], rtt: p[2] };
-          hops.set(hopN, hop);
-          strikeFrame(ip, 'trace', 'progress', { ...hop, target: isTarget });
-        }
-      }
-    });
-    proc.on('error', e => {
-      if (tool === 'traceroute' && e.code === 'ENOENT') { run('tracepath'); return; }
-      finish('error', { error: e.message });
-    });
-    // timedOut = the 45s cap killed it: the wrapper re-raises SIGKILL on
-    // itself (see strikeNmap), so Node reports a signal, not code 137.
-    proc.on('exit', (code, sig) => finish('done', {
-      tool, ms: Date.now() - t0, timedOut: code === 137 || sig === 'SIGKILL',
-      hops: [...hops.values()].sort((a, b) => a.hop - b.hop),
-      reached: [...hops.values()].some(h => h.addr === ip),
-    }));
-  };
-  run('traceroute');
-}
-
-// REPORT — ask the threat-intel registries what they think of the address.
-// GreyNoise community needs no token; the AbuseIPDB check joins in when a
-// token is stashed in ~/.secrets (same pattern as the SerpAPI one).
-const ABUSE_KEY_FILE = join(homedir(), '.secrets', 'abuseipdb-token');
-async function strikeReport(ip) {
-  const [gn, ab] = await Promise.allSettled([
-    // 404 from the community API is a real answer ("no record"), not a fault.
-    (async () => {
-      const r = await fetch(`https://api.greynoise.io/v3/community/${ip}`, { signal: AbortSignal.timeout(7000) });
-      if (r.status === 404) return null;
-      if (!r.ok) throw new Error(`greynoise -> ${r.status}`);
-      return r.json();
-    })(),
-    existsSync(ABUSE_KEY_FILE)
-      ? jfetch(`https://api.abuseipdb.com/api/v2/check?ip=${ip}`, { headers: { Key: readFileSync(ABUSE_KEY_FILE, 'utf8').trim(), Accept: 'application/json' } })
-      : Promise.reject(new Error('no abuseipdb token')),
-  ]);
-  const d = {};
-  if (gn.status === 'fulfilled') {
-    if (gn.value) { d.noise = gn.value.noise; d.category = gn.value.category ?? null; d.lastSeen = gn.value.last_seen ?? null; }
-    else d.noise = null;
-  }
-  if (ab.status === 'fulfilled' && ab.value?.data?.score != null) d.abuseScore = ab.value.data.score;
-  if (!('noise' in d) && !('abuseScore' in d)) throw new Error('neither registry answered');
-  strikeFrame(ip, 'report', 'done', {
-    ...d,
-    note: d.noise === false && (d.abuseScore == null || d.abuseScore < 20)
-      ? 'clean per registries — innocent scanner or shared NAT exit'
-      : d.noise === null
-        ? 'no GreyNoise record for this address'
-        : d.noise
-          ? `known noisy source${d.category ? ` (${d.category})` : ''}${d.lastSeen ? ` · last seen ${d.lastSeen}` : ''}`
-          : `abuseipdb score ${d.abuseScore ?? '?'}%`,
-  });
-  strikeFinish(ip);
-}
-
-// DENY — temporary nftables drop on the BRIDGE HOST's firewall (this box runs
-// firewalld; the UDM edge itself is a separate device we can't reach from
-// here). Our own table, so UDM/firewalld chains are never touched; the set
-// element carries a timeout, so the punishment can't outlive the duration.
-const NFT_TABLE = 'inet ed_counter';
-// The set needs `flags timeout` before per-element timeouts are accepted at
-// all; the 60s default (matching the duration clamp) caps anything added
-// without one. Per-element `timeout`, not `expires` — `expires` is only
-// accepted when replicating a ruleset via nft -f, not on `add element`.
-const NFT_SETUP = `table ${NFT_TABLE} {
-  set strikes { type ipv4_addr; flags timeout; timeout 60s; }
-  chain deny {
-    type filter hook input priority 0; policy accept;
-    ip saddr @strikes drop;
-  }
-}`;
-let nftOk = null;
-async function nftUsable() {
-  if (nftOk === null) {
-    try { await execFileP('sudo', ['-n', 'nft', 'list', 'tables']); nftOk = true; }
-    catch { nftOk = false; log('[strike] no passwordless-sudo nftables — deny strike unavailable'); }
-  }
-  return nftOk;
-}
-async function nftEnsure() {
-  try { await execFileP('sudo', ['-n', 'nft', 'list', 'table', 'inet', 'ed_counter']); return; } catch {}
-  // execFile's `input` option never closes the child's stdin, so `nft -f -`
-  // would wait for more script forever — hand it a temp file instead.
-  const f = join(tmpdir(), `ed-nft-${process.pid}-${Date.now()}.nft`);
+async function executeProbe(id, target, port) {
+  probeFrame(target, id, 'start', { port });
   try {
-    writeFileSync(f, NFT_SETUP + '\n');
-    await execFileP('sudo', ['-n', 'nft', '-f', f]);
-  } finally {
-    try { rmSync(f, { force: true }); } catch {}
-  }
-}
-async function strikeDeny(ip, duration) {
-  if (!(await nftUsable())) {
-    strikeFrame(ip, 'deny', 'error', { error: 'nftables not usable on this host (need passwordless sudo nft)' });
-    strikeFinish(ip);
-    return;
-  }
-  try {
-    await nftEnsure();
-    await execFileP('sudo', ['-n', 'nft', 'add', 'element', NFT_TABLE, 'strikes', `{ ${ip} timeout ${duration}s }`]);
-    strikeFrame(ip, 'deny', 'done', { ip, seconds: duration, note: `locked out of this host for ${duration}s — rule self-expires` });
+    const res = await runProbe(id, target, port, line => probeFrame(target, id, 'progress', { line }));
+    probeFrame(target, id, 'done', res);
   } catch (e) {
-    strikeFrame(ip, 'deny', 'error', { error: String(e.stderr ?? e.message).trim().split('\n').pop() });
+    probeFrame(target, id, 'error', { error: String(e.cause?.code ?? e.cause?.message ?? e.message).trim() });
+  } finally {
+    probeFinish(target);
   }
-  strikeFinish(ip);
 }
 
 // -------------------------------------------------------------- http + ws
@@ -769,10 +443,11 @@ const server = createServer(async (req, res) => {
   if (req.url === '/healthz') { res.end('ok'); return; }
   if (req.url.startsWith('/api/recon')) {
     if (isPublic(req)) { res.statusCode = 403; res.end('{"error":"recon is local-only"}'); return; }
-    const ip = new URL(req.url, 'http://x').searchParams.get('ip') ?? '';
-    if (!/^\d{1,3}(\.\d{1,3}){3}$/.test(ip)) { res.statusCode = 400; res.end('{"error":"bad ip"}'); return; }
+    const q = new URL(req.url, 'http://x').searchParams.get('ip') ?? '';
     res.setHeader('Content-Type', 'application/json');
     if (req.url.startsWith('/api/recon/serp')) {
+      const ip = q;
+      if (!/^\d{1,3}(\.\d{1,3}){3}$/.test(ip)) { res.statusCode = 400; res.end('{"error":"bad ip"}'); return; }
       try {
         res.end(JSON.stringify({ ip, serp: await serpFor(ip) }));
       } catch (e) {
@@ -782,7 +457,15 @@ const server = createServer(async (req, res) => {
       return;
     }
     try {
-      const data = await recon(ip);
+      let ip = q, host = null;
+      if (!/^\d{1,3}(\.\d{1,3}){3}$/.test(q)) {
+        // manual lookups arrive as hostnames — resolve them here (the browser
+        // host could never reach them anyway).
+        if (!/^[a-z0-9]([a-z0-9.-]{0,251}[a-z0-9])?$/i.test(q)) { res.statusCode = 400; res.end('{"error":"bad ip"}'); return; }
+        host = q;
+        ip = (await lookup(q, { family: 4 })).address;
+      }
+      const data = await recon(ip, host);
       res.setHeader('Content-Type', 'application/json');
       res.end(JSON.stringify(data));
     } catch (e) {
@@ -829,7 +512,12 @@ const server = createServer(async (req, res) => {
     }
     return;
   }
-  if (req.url.startsWith('/api/strike') && req.method === 'POST') {
+  if (req.url.startsWith('/api/probes') && req.method === 'GET') {
+    res.setHeader('Content-Type', 'application/json');
+    res.end(JSON.stringify(probeCatalog()));
+    return;
+  }
+  if (req.url.startsWith('/api/probe') && req.method === 'POST') {
     const json = (code, obj) => { res.statusCode = code; res.setHeader('Content-Type', 'application/json'); res.end(JSON.stringify(obj)); };
     let body;
     try {
@@ -840,48 +528,25 @@ const server = createServer(async (req, res) => {
         req.on('error', reject);
       });
     } catch { json(400, { error: 'bad json body' }); return; }
-    const ip = String(body.ip ?? '');
-    const kind = body.kind;
-    const bad = validPublicIp(ip);
+    const target = String(body.target ?? '').trim();
+    const id = String(body.probe ?? '');
+    const bad = validTarget(target) || (PROBES[id] ? null : 'unknown probe');
     if (bad) { json(400, { error: bad }); return; }
-    if (!['nmap', 'icmp', 'udp', 'knock', 'trace', 'report', 'deny'].includes(kind)) {
-      json(400, { error: 'kind must be nmap | icmp | udp | knock | trace | report | deny' });
-      return;
-    }
-    const variant = ['quick', 'deep', 'vuln'].includes(body.variant) ? body.variant : 'quick';
-    const duration = Math.min(60, Math.max(5, Number(body.duration) || 15));
-    const port = Math.min(65535, Math.max(1, Number(body.port) || 53));
-    const cur = strikes.get(ip) ?? {};
-    if (cur.active) { json(409, { error: `strike already in flight on this ip: ${cur.kind}` }); return; }
+    const port = Math.min(65535, Math.max(1, Number(body.port) || PROBES[id].ports[0]));
+    const cur = probeState.get(target) ?? {};
+    if (cur.active) { json(409, { error: `probe already in flight on this target: ${cur.id}` }); return; }
     if (cur.cooldownUntil > Date.now()) { json(429, { error: `cooldown — try again in ${Math.ceil((cur.cooldownUntil - Date.now()) / 1000)}s` }); return; }
-    if ([...strikes.values()].filter(s => s.active).length >= 3) { json(429, { error: 'three strikes already in flight' }); return; }
-    strikes.set(ip, { kind, active: true, cooldownUntil: 0 });
-    const withPort = kind === 'udp' || kind === 'knock';
-    json(202, { ok: true, kind, duration, variant: kind === 'nmap' ? variant : undefined, port: withPort ? port : undefined });
-    strikeFrame(ip, kind, 'start', { duration, variant: kind === 'nmap' ? variant : undefined, port: withPort ? port : undefined });
-    try {
-      const started =
-        kind === 'nmap' ? strikeNmap(ip, variant)
-        : kind === 'icmp' ? strikeIcmp(ip, duration)
-        : kind === 'udp' ? strikeUdp(ip, port, duration)
-        : kind === 'knock' ? strikeKnock(ip, port, Math.max(1, Math.min(10, Math.round(duration / 3))))
-        : kind === 'trace' ? strikeTrace(ip)
-        : kind === 'report' ? strikeReport(ip)
-        : strikeDeny(ip, duration);
-      // report/deny are async and can reject — an unguarded rejection would
-      // kill the whole bridge (unhandled rejection).
-      if (started?.catch) started.catch(e => {
-        log('[strike] error', e.message);
-        strikeFrame(ip, kind, 'error', { error: e.message });
-        strikeFinish(ip);
-      });
-    } catch (e) {
-      log('[strike] error', e.message);
-      strikeFrame(ip, kind, 'error', { error: e.message });
-      strikeFinish(ip);
-    }
+    if ([...probeState.values()].filter(s => s.active).length >= 3) { json(429, { error: 'three probes already in flight' }); return; }
+    probeState.set(target, { id, active: true, cooldownUntil: 0 });
+    json(202, { ok: true, probe: id, target, port });
+    executeProbe(id, target, port).catch(e => {
+      log('[probe] error', e.message);
+      probeFrame(target, id, 'error', { error: e.message });
+      probeFinish(target);
+    });
     return;
   }
+
   let p = normalize(join(webDist, req.url === '/' ? 'index.html' : req.url.split('?')[0]));
   if (!p.startsWith(webDist) || !existsSync(p) || statSync(p).isDirectory()) {
     res.statusCode = 404; res.end('not found (run `npm run build` for the static bundle, or use the Vite dev server)');

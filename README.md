@@ -35,7 +35,8 @@ the scene without a gateway.*
 | Admitted panel (teal, left) | Top accepted inbound IPs (DNAT + WAN_IN); a red ⚠ row means that IP was **also denied** by the WAN block rule in the same range (probed first, got in anyway — always shown even if it ranks below the display cut) |
 
 HUD interaction: click any IP or port to copy it to the clipboard (the text is
-also selectable for drag-copy).
+also selectable for drag-copy). Clicking an IP (or LOOKUPing one) opens the
+recon panel with the probe catalog; see *CVE probes* below.
 
 On phones (≤ 720 px wide, or ≤ 520 px tall in landscape) the header and stats
 collapse into one strip, the feed shows the latest three lines, and Most
@@ -63,29 +64,38 @@ The Homeworld and Meteor storm follow
 [netsec-defender](https://github.com/Frette69/netsec-defender), a Home
 Assistant card built on this project that swaps the station for an Earth and
 the bots for meteors.
-## Counter-strikes
 
-Clicking an IP opens the recon drill-down, which also offers **counter-strikes**
-— the bridge hits the scanner back from this host (`POST /api/strike`,
-results streamed live over the WS into the panel, and a friendly streak flies
-out toward the offender's bearing in the scene):
+## CVE probes + manual lookup
 
-| Button | What it does |
-| --- | --- |
-| 🔎 FINGERPRINT | `nmap -Pn -sV --top-ports 100`, escalated to `sudo nmap … -O` for OS detection when passwordless sudo is available (checked once, cached) |
-| 💥 ICMP FLOOD | `ping -f` for 15 s (unprivileged; `-i 0.002` is the minimum a non-root user may flood at) |
-| 💥 UDP :port | Pure-Node dgram flood at the port the syslog says they were probing (~500 pps), reporting whether the port answers with ICMP port-unreachables |
+Clicking any IP — or typing an **IP/hostname into the LOOKUP box** top-left —
+opens the recon drill-down. For hostnames, the *bridge* resolves the name and
+runs everything from its own worker process: which is exactly the point. The
+targets are internal services (in-cluster names your browser could never even
+resolve), and the probes run where those services are reachable.
 
-The panel also shows a **TTL hint** badge: the UDM syslog carries a TTL on
-every denied packet, and the median TTL is a coarse OS fingerprint
-(64 → Linux/Unix-ish, 128 → Windows-ish, 255 → Apple/network gear) plus a
-hop estimate — passive, zero traffic.
+Each **CVE probe** is a Proof-of-Information check: one or two *inert*
+requests with a random nonce, then we read how the target reacted. Only a
+vulnerable stack can react this way — nothing executes, persists, or mutates:
 
-Guards: public IPv4 only (no striking 10/8, 192.168/16, 172.16/12, 127/8,
-169.254/16), 15 s per-IP cooldown after a strike, max 3 concurrent strikes,
-hard 60 s duration cap, nmap hard-killed at 90 s. It is a slap, not a meltdown
-— the real deterrent is the WAN block rule (and an abuse email, which the
-panel surfaces).
+| Button | CVE | What the probe actually does |
+| --- | --- | --- |
+| 🔥 LOG4SHELL | CVE-2021-44228 | Sends `${{::java.version}}` as a header. A still-vulnerable Log4j *evaluates* it and leaks the runtime version into whatever it echoes back. No JNDI, no callback, no code exec. |
+| ☕ JAVA4SHELL | CVE-2026-114938 | Fingerprint the advertised JVM build (banner/actuator) against the known-affected ranges (17.0.6→27 before the `.1` fixes), and offer the canonical 65-byte Base64 trigger to a login-path decoder as a harmless exercise. |
+| 🏛 NEMESIIS | CVE-2026-142748 | Differential GET: plain URI vs the crafted shape (`/(X(1))/` token + `/.../` padding + `..?`, >259 chars). Patched pipeline answers both identically; unpatched hands the request to ASP.NET's dynamic-compile stage and says so in the error. |
+| 🐘 PHP4SHELL | CVE-2026-109618/19 | Multipart POST carrying `PHP_SESSION_UPLOAD_PROGRESS` + a malformed `PHPSESSID`. Vulnerable PHP emits its three session diagnostics; fixed builds stay silent. |
+| 📊 METABASE SQL | CVE-2026-72898 | `POST /api/session/reset_password` with `"user-id":{"raw":"1/0"}`. Patched builds type-check the object (clean 400); vulnerable ones compile it into SQL and the app DB itself answers with the error — on zero rows (invalid token), so nothing is read or changed. |
+
+Verdicts stream live over the WS into the panel: **VULNERABLE / patched /
+inconclusive / not this stack** — probes never claim *patched* from silence
+they can't attribute (display_errors-off hides a vulnerable PHP just like a
+fixed one would, and we say so). A teal streak flies out toward the target's
+bearing while it runs.
+
+Guards: pure `fetch` from the worker — no nmap, no child processes, no sudo,
+**no firewall writes** — one attempt per request, ≤5 s timeouts, one probe in
+flight per target, 10 s per-target cooldown, ≤3 running, 96 KiB read cap.
+The catalog lives in `server/src/probes.mjs`; `GET /api/probes` publishes it
+to the HUD, and a probe is just a small object in that file.
 
 ## Architecture
 

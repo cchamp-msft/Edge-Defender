@@ -13,6 +13,7 @@
     "dev": "concurrently -n bridge,web -c cyan,magenta \"npm run dev -w server\" \"npm run dev -w web\"",
     "build": "npm run build -w web",
     "start": "npm run start -w server",
+    "test": "node --test server/test/",
     "models": "node tools/compress-models.mjs",
     "demo:up": "docker compose up -d --build",
     "demo:down": "docker compose down",

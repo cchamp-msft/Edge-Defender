@@ -125,18 +125,19 @@ net.addEventListener('stats', e => {
 net.addEventListener('event', e => {
   const ev = e.detail;
   if (ev.backlog) return;                 // history: counted in stats, not animated
-  if (ev.kind === 'attack') { hostiles.spawn(ev); hud.noteAttack(ev); }
+  if (ev.kind === 'attack') hostiles.spawn(ev);
   else if (ev.kind === 'accept') { couriers.spawn(ev); hud.addAccept(ev); hud.chime(); }
   else if (ev.kind === 'lan') swarm.spawn(ev);
   else if (ev.kind === 'cef') { hud.addCef(ev); cefT = now(); }
 });
 
-// Counter-strike frames from the bridge: stream the HUD log + launch a
-// friendly streak out toward the offender's bearing on the way out.
-net.addEventListener('strike', e => {
+// CVE-probe frames from the bridge: stream the HUD log + launch a friendly
+// probe streak out toward the target's bearing on the way out — the worker
+// reached out, you watch it leave.
+net.addEventListener('probe', e => {
   const m = e.detail;
-  hud.onStrike(m);
-  if (m.status === 'start') retorts.spawn(m.ip, m.kind === 'icmp' ? 0xffab2e : m.kind === 'udp' ? 0x7ea6ff : m.kind === 'deny' ? 0xff5566 : 0x2de0d0);
+  hud.onProbe(m);
+  if (m.status === 'start') retorts.spawn(m.target);   // teal — diagnostic, not a weapon
 });
 
 // Debug handle for inspection from the console.

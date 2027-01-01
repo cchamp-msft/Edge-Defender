@@ -1,5 +1,7 @@
 // DOM HUD: mirrors the Grafana dashboard panels — stats, most-wanted denied
-// IPs, targeted ports, and a live event ticker.
+// IPs, targeted ports, a live event ticker, and CVE probes + manual lookups
+// run by the bridge's worker process (the browser only asks for a verdict and
+// watches the streak leave).
 
 import { tableFor } from './themes.js';
 
@@ -25,9 +27,10 @@ export class Hud {
     this.soundOn = false;
     this.audio = null;
     this.actx = null;
-    this.reconIp = null;                 // IP the recon panel is showing
-    this.lastDpt = new Map();            // src ip -> last probed port (for the udp strike)
-    this.strikeLines = [];
+    this.reconIp = null;                 // address/hostname the recon panel is showing
+    this.probeLines = [];                // probe log for the open panel
+    this.catalog = null;                 // probe definitions, fetched once from /api/probes
+    this.portByTarget = new Map();       // target -> port typed into the panel
     $('sound').addEventListener('click', () => this.toggleSound());
     // Phone layout: the data panels are bottom sheets, one open at a time,
     // toggled from the tab bar (the bar is hidden on wider screens).
@@ -59,11 +62,28 @@ export class Hud {
     $('recon-close').addEventListener('click', () => $('recon').classList.remove('open'));
     addEventListener('keydown', e => { if (e.key === 'Escape') { $('recon').classList.remove('open'); $('look').classList.remove('open'); } });
 
-    // Counter-strike buttons (delegated — the panel content is rebuilt per IP).
+    // Probe buttons + port field (delegated — the panel content is rebuilt per target).
     $('recon').addEventListener('click', e => {
-      const b = e.target.closest('[data-strike]');
-      if (b && !b.disabled) this.fireStrike(b.dataset.strike, b.dataset.variant);
+      const b = e.target.closest('[data-probe]');
+      if (b && !b.disabled) this.fireProbe(b.dataset.probe);
     });
+    $('recon').addEventListener('change', e => {
+      if (e.target.classList?.contains('probe-port') && this.reconIp) this.portByTarget.set(this.reconIp, e.target.value);
+    });
+    // Manual lookup: any IP or service hostname opens the same panel.
+    const go = () => { const q = $('lookup-q').value.trim(); if (q) this.openRecon(q); };
+    $('lookup-go').addEventListener('click', go);
+    $('lookup-q').addEventListener('keydown', e => { if (e.key === 'Enter') go(); });
+  }
+
+  async ensureCatalog() {
+    if (!this.catalog) {
+      try {
+        const c = await (await fetch('/api/probes')).json();
+        this.catalog = Array.isArray(c) ? c : [];
+      } catch { this.catalog = []; }
+    }
+    return this.catalog;
   }
 
   // The look picker: one row of chips per choice (space / home / invaders),
@@ -138,7 +158,7 @@ export class Hud {
     const panel = $('recon');
     const body = $('recon-body');
     this.reconIp = ip;
-    this.strikeLines = [];
+    this.probeLines = [];
     panel.classList.add('open');
     if (this.publicView) {
       // Live recon (SerpAPI, cluster ingress logs) stays on the LAN; shared
@@ -155,6 +175,7 @@ export class Hud {
       return;
     }
     body.innerHTML = `<h2>${esc(ip)}</h2><div class="r-dim">running recon…</div>`;
+    const catalog = await this.ensureCatalog();
     let d;
     try {
       const r = await fetch(`/api/recon?ip=${encodeURIComponent(ip)}`);
@@ -185,7 +206,8 @@ export class Hud {
       : serp.length ? serp.map(serpRow).join('') : `<div class="r-dim">No results — a quiet IP.</div>`;
 
     body.innerHTML = `
-      <h2>${esc(d.ip)}</h2>
+      <h2>${esc(d.host ?? d.ip)}</h2>
+      ${d.host ? `<div class="r-dim">resolved → ${esc(d.ip)}</div>` : ''}
       ${d.rdns?.length ? `<div class="r-dim">${d.rdns.map(esc).join(' · ')}</div>` : ''}
       <div class="r-badges">${badges.map(b => `<span class="r-badge">${esc(b)}</span>`).join('')}${warns.map(w => `<span class="r-badge warn">${esc(w)}</span>`).join('')}</div>
       ${d.rdap ? `<div class="r-section"><div class="sub">Registration (RDAP)</div><div class="r-kv">
@@ -207,20 +229,13 @@ export class Hud {
         <a href="${esc(d.links.google)}" target="_blank" rel="noopener noreferrer">GOOGLE</a>
       </div>
       <div class="r-section">
-        <div class="sub">Counter-strike · fire back from this host</div>
-        <div class="strike-btns${d.ttl?.distant ? ' spoofed' : ''}">
-          <button class="strike-btn" data-strike="nmap" title="nmap top-100 + service versions (+ OS via sudo)">🔎 FINGERPRINT</button>
-          <button class="strike-btn" data-strike="nmap" data-variant="deep" title="nmap top-1000 + service versions (slower)">🔎 DEEP SCAN</button>
-          <button class="strike-btn" data-strike="nmap" data-variant="vuln" title="nmap known-vuln scripts on the top ports">🔎 VULN SCRIPTS</button>
-          <button class="strike-btn" data-strike="icmp" title="ping -f for 15s">💥 ICMP FLOOD</button>
-          <button class="strike-btn" data-strike="udp" title="UDP flood at the port they were probing">💥 UDP <span class="udp-port">:${this.lastDpt.get(d.ip) ?? 53}</span></button>
-          <button class="strike-btn" data-strike="knock" title="TCP-connect to the port they were probing — real host?">🔔 KNOCK</button>
-          <button class="strike-btn" data-strike="trace" title="tracepath walk to them, hop by hop">🧭 TRACE</button>
-          <button class="strike-btn" data-strike="report" title="GreyNoise + AbuseIPDB reputation lookup">📋 REPORT</button>
-          <button class="strike-btn" data-strike="deny" title="nftables drop on this host for 30s (self-expires)">⛔ DENY</button>
+        <div class="sub">CVE probes · run by the bridge worker · inert payloads</div>
+        <div class="probe-btns">
+          ${catalog.map(p => `<button class="probe-btn" data-probe="${esc(p.id)}" title="${esc(p.name)} ${esc(p.cve)} (${esc(p.cvss)}) — ${esc(p.blurb)} · ${esc(p.affects)} · default :${p.ports.join('/')}">${p.icon} ${esc(p.name)}</button>`).join('') || '<span class="r-dim">catalogue unavailable</span>'}
+          <input class="probe-port" type="text" inputmode="numeric" size="5" placeholder=":port" value="${esc(this.portByTarget.get(ip) ?? '')}" title="override the target port (blank = the probe's own default)"/>
         </div>
-        ${d.ttl?.distant ? `<div class="r-warn-note">⚠ TTL says ~${d.ttl.hops} hops away — likely spoofed or a DC relay; strikes may be wasted</div>` : ''}
-        <pre class="strike-log" hidden></pre>
+        ${d.ttl?.distant ? `<div class="r-warn-note">⚠ TTL says ~${d.ttl.hops} hops away — likely spoofed or a DC relay</div>` : ''}
+        <pre class="probe-log" hidden></pre>
       </div>`;
     if (!d.serpPending) return;
     // The search runs on after the rest of the panel is up; drop the answer
@@ -236,113 +251,63 @@ export class Hud {
     if (slot && this.reconIp === d.ip) slot.innerHTML = serpHtml(serp);
   }
 
-  // ------------------------------------------------------- counter-strike
-  async fireStrike(kind, variant) {
-    const ip = this.reconIp;
-    if (!ip) return;
-    const port = this.lastDpt.get(ip) ?? 53;
-    this.setStrikeBusy(true);
-    const launch = {
-      nmap: variant === 'deep' ? 'nmap --top-ports 1000' : variant === 'vuln' ? 'nmap --script=vuln' : 'nmap -Pn -sV',
-      icmp: 'ping -f', knock: `tcp knock :${port}`, trace: 'tracepath -n',
-      report: 'registry report', deny: 'nftables deny 30s', udp: `udp flood :${port}`,
-    }[kind];
-    this.logStrike(`▶ ${launch} vs ${ip} …`);
+  // ------------------------------------------------------------- CVE probes
+  async fireProbe(id) {
+    const target = this.reconIp;
+    if (!target) return;
+    const port = document.querySelector('#recon-body .probe-port')?.value || this.portByTarget.get(target) || '';
+    if (port) this.portByTarget.set(target, port);
+    this.setProbeBusy(true);
+    const p = (this.catalog ?? []).find(x => x.id === id);
+    this.logProbe(`▶ ${p ? `${p.icon} ${p.name} · ${p.cve}` : id} → ${target}${port ? `:${port}` : ''} …`);
     try {
-      const r = await fetch('/api/strike', {
+      const r = await fetch('/api/probe', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ ip, kind, port, variant, duration: kind === 'deny' ? 30 : undefined }),
+        body: JSON.stringify({ target, probe: id, port: port || undefined }),
       });
       const d = await r.json();
-      if (!r.ok) { this.logStrike(`⚠ ${d.error ?? r.status}`); this.setStrikeBusy(false); }
+      if (!r.ok) { this.logProbe(`⚠ ${d.error ?? r.status}`); this.setProbeBusy(false); }
     } catch (e) {
-      this.logStrike(`⚠ ${e.message}`);
-      this.setStrikeBusy(false);
+      this.logProbe(`⚠ ${e.message}`); this.setProbeBusy(false);
     }
   }
 
-  onStrike(m) {
-    if (m.ip !== this.reconIp) return;
-    if (m.status === 'start') { this.setStrikeBusy(true); this.retort(); }
-    // Gauge lines (icmp/udp/knock) overwrite their own row; console streams
-    // (nmap) and hop-by-hop walks (trace) append.
-    else if (m.status === 'progress') this.logStrike(this.strikeProgress(m), { replace: ['icmp', 'udp', 'knock'].includes(m.kind) });
-    else if (m.status === 'error') { this.setStrikeBusy(false); this.logStrike(`⚠ ${m.data?.error ?? 'strike failed'}`); }
+  onProbe(m) {
+    if (m.target !== this.reconIp) return;
+    if (m.status === 'start') { this.setProbeBusy(true); this.retort(); }
+    else if (m.status === 'progress') this.logProbe(`  ${m.data.line}`, { replace: true });
+    else if (m.status === 'error') { this.setProbeBusy(false); this.logProbe(`⚠ ${m.data?.error ?? 'probe failed'}`); }
     else if (m.status === 'done') {
-      this.setStrikeBusy(false);
-      this.logStrike(this.strikeDone(m));
-      this.tick('strike', this.strikeTick(m));
+      this.setProbeBusy(false);
+      const v = m.data?.verdict;
+      const sym = { vulnerable: '✖ VULNERABLE', patched: '✔ patched', inconclusive: '◦ inconclusive', 'not-applicable': '· not this stack' }[v] ?? '✔ done';
+      const ev = (m.data?.evidence ?? []).map(e => `  ${e}`).join('\n');
+      this.logProbe([sym + (m.data?.note ? ` — ${m.data.note}` : ''), ev].filter(Boolean).join('\n'));
+      this.tick('probe', this.probeTick(m));
     }
   }
 
-  strikeProgress(m) {
-    if (m.kind === 'nmap') return `  ${m.data.line}`;
-    if (m.kind === 'icmp') return `  flooding … ${m.data.elapsed}s`;
-    if (m.kind === 'knock') return `  knock ${m.data.attempt}/${m.data.of} → ${m.data.result}`;
-    if (m.kind === 'trace') return `  hop ${m.data.hop}: ${m.data.addr}  ${m.data.rtt} ms`;
-    return `  sent ${fmt(m.data.sent)} · ~${fmt(m.data.pps)} pps${m.data.unreach ? ` · icmp-err ${fmt(m.data.unreach)}` : ''}`;
+  probeTick(m) { return `⚕ ${m.target}: ${m.id} → ${m.data?.verdict ?? 'error'}`; }
+
+  setProbeBusy(busy) {
+    document.querySelectorAll('#recon-body .probe-btn').forEach(b => { b.disabled = busy; });
   }
 
-  strikeDone(m) {
-    const d = m.data ?? {};
-    if (m.kind === 'nmap') {
-      const os = d.os
-        ? ` · OS: ${d.os.name}${d.os.accuracy != null ? ` (${d.os.accuracy}%${d.os.guessed ? ' guess' : ''})` : ''}`
-        : d.timedOut ? ' · OS: n/a (timed out)' : ' · OS: n/a (needs open + closed ports)';
-      const n = d.openPorts?.length ?? 0;
-      return `✔ done in ${(d.ms / 1000).toFixed(0)}s${os} · ${n} open port${n === 1 ? '' : 's'}${d.escalated ? ' (sudo -O)' : ''}`;
-    }
-    if (m.kind === 'icmp') return d.sent != null ? `✔ ${fmt(d.sent)} sent · ${fmt(d.recv)} back · ${d.lossPct}% loss · ~${fmt(d.pps)} pps` : `✔ ended${d.note ? ` (${d.note})` : ''}`;
-    if (m.kind === 'knock') return `✔ ${d.open}/${d.attempts} open on :${d.port} — ${d.note}`;
-    if (m.kind === 'trace') {
-      const last = d.hops?.at(-1);
-      return `✔ ${d.hops?.length ?? 0} hops via ${d.tool}${d.timedOut ? ' (timed out)' : ''} · ${d.reached ? `target reached @ ${last?.rtt ?? '?'} ms` : 'route not reached (target silent)'}`;
-    }
-    if (m.kind === 'report') return `✔ ${d.note}${d.abuseScore != null ? ` · abuseipdb ${d.abuseScore}%` : ''}`;
-    if (m.kind === 'deny') return `✔ ${d.note}`;
-    return `✔ ${d.note ?? ''} · ${fmt(d.sent)} sent · ~${fmt(d.pps)} pps`;
-  }
-
-  strikeTick(m) {
-    const d = m.data ?? {};
-    if (m.kind === 'nmap') return `⚔ ${m.ip}: ${d.openPorts?.length ?? 0} open ports${d.os ? ` · ${d.os.name}` : ''}`;
-    if (m.kind === 'icmp') return `⚔ ${m.ip}: ${fmt(d.sent ?? 0)} icmp pings at ~${fmt(d.pps ?? 0)} pps`;
-    if (m.kind === 'knock') return `⚔ ${m.ip}: :${d.port} ${d.open ? 'is open — real host' : 'did not answer'}`;
-    if (m.kind === 'trace') return `⚔ ${m.ip}: ${d.hops?.length ?? 0} hops out to them`;
-    if (m.kind === 'report') return `⚔ ${m.ip}: ${d.note}`;
-    if (m.kind === 'deny') return `⚔ ${m.ip}: locked out ${d.seconds}s`;
-    return `⚔ ${m.ip}: flooded their :${d.port ?? '?'} · ${fmt(d.sent ?? 0)} packets`;
-  }
-
-  setStrikeBusy(busy) {
-    document.querySelectorAll('#recon-body .strike-btn').forEach(b => { b.disabled = busy; });
-  }
-
-  logStrike(line, { replace = false } = {}) {
-    const el = document.querySelector('#recon-body .strike-log');
+  logProbe(line, { replace = false } = {}) {
+    const el = document.querySelector('#recon-body .probe-log');
     if (!el) return;
-    // Progress frames overwrite their own gauge line (indented) but never
-    // the launch / done / error lines.
-    const last = this.strikeLines[this.strikeLines.length - 1];
-    if (replace && last?.startsWith('  ')) this.strikeLines[this.strikeLines.length - 1] = line;
-    else this.strikeLines.push(line);
-    if (this.strikeLines.length > 80) this.strikeLines.shift();
+    // Step lines overwrite the previous step line; launches/verdicts stack.
+    const isStep = line.startsWith('  ');
+    const last = this.probeLines[this.probeLines.length - 1];
+    if (replace && isStep && last?.startsWith('  ')) this.probeLines[this.probeLines.length - 1] = line;
+    else this.probeLines.push(line);
+    if (this.probeLines.length > 80) this.probeLines.shift();
     el.hidden = false;
-    el.textContent = this.strikeLines.join('\n');
+    el.textContent = this.probeLines.join('\n');
     el.scrollTop = el.scrollHeight;
   }
 
-  // An attack event landed — remember which port it probed (for the udp
-  // strike) and refresh the button label if this IP's panel is open.
-  noteAttack(ev) {
-    if (ev.src && ev.dpt) this.lastDpt.set(ev.src, ev.dpt);
-    if (ev.src === this.reconIp) {
-      const el = document.querySelector('#recon-body .udp-port');
-      if (el && ev.dpt) el.textContent = ':' + ev.dpt;
-    }
-  }
-
-  // Ascending blip — our counter-strike leaves (contrast with the falling zap).
+  // Ascending blip — our probe leaves (contrast with the falling zap).
   retort() { this.blip(180, 960, 0.35, 'square', 0.05); }
 
   toggleSound() {

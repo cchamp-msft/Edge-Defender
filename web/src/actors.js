@@ -610,11 +610,11 @@ export async function buildGate(scene) {
   };
 }
 
-// -------------------------------------------------------- counter-strike retorts
-// Friendly streaks that fly OUT from the shield toward a scanner's bearing
-// when the bridge fires back (nmap/icmp/udp) — the reaction, made visible.
-// Same bearing hash as the incoming hostiles, so you watch it leave from the
-// exact direction the offender attacks from.
+// ------------------------------------------------------------- probe retorts
+// Friendly streaks that fly OUT from the shield toward a probe target's
+// bearing when the bridge worker fires a CVE probe — the reach-out, made
+// visible. Same bearing hash as the incoming hostiles, so you watch it leave
+// from the exact direction the address sits in.
 export class Retorts {
   constructor(scene, shield, bursts) {
     this.scene = scene; this.shield = shield; this.bursts = bursts;
